@@ -1,0 +1,25 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test without network or API credentials
+        shell: zsh -eo pipefail {0}
+        run: |
+          unset OPENAI_API_KEY
+          for command in build test; do
+            sandbox-exec -p '(version 1) (allow default) (deny network*)' swift "$command" --disable-sandbox
+          done
+      - name: Check bundle replacement and rollback
+        run: scripts/test-publish.zsh
+      - name: Check recorded usage accounting
+        run: zsh scripts/test-metrics.zsh
+      - name: Build and verify the local app
+        run: scripts/build-app.zsh release

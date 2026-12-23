@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>TandemApp</string>
+<key>CFBundleName</key><string>Tandem</string>
+<key>CFBundleDisplayName</key><string>Tandem</string>
+<key>CFBundleIdentifier</key><string>dev.tandem.app</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Tandem uses your voice for requests during a session.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Tandem shares your screen with OpenAI during a session.</string>
+<key>NSAccessibilityUsageDescription</key><string>Tandem clicks and types on your behalf and checks the target before acting.</string>
+</dict></plist>

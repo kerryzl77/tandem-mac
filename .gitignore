@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+.DS_Store
+dist/
+.env
+*.key
+logs/
+
+build/
+
+# Large media stays out of the repo
+*.mp4
+
+!docs/tandem.mp4
