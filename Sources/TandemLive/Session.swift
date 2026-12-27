@@ -3,6 +3,8 @@ import TandemCore
 import CoreVideo
 @preconcurrency import LiveKitWebRTC
 
+public enum TransportLink: Sendable { case up, wavering, down }
+
 @MainActor
 public protocol Brain {
     var events: AsyncStream<Data> { get }
@@ -132,7 +134,12 @@ public final class Session: Brain {
     public func send(_ event: Object) throws {
         let data = try JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes])
         guard channel.readyState == .open, channel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
-        else { throw Failure("Data channel send failed (\(data.count) bytes)") }
+        else {
+            // A tool result can race the end of the receive stream. Only a
+            // confirmed disconnect should follow the stream's reconnect path.
+            if link == .down { throw Failure(LiveBrain.closedMessage) }
+            throw Failure("Data channel send failed (\(data.count) bytes)")
+        }
         log.write("send", event)
     }
 
@@ -149,6 +156,16 @@ public final class Session: Brain {
         let report = await peer.statistics()
         for row in report.statistics.values where ["outbound-rtp", "remote-inbound-rtp", "inbound-rtp"].contains(row.type) {
             log.write("local", ["type": row.type, "values": row.values])
+        }
+    }
+
+    // What the transport itself reports. Read by the app to notice a dead connection.
+    public var link: TransportLink {
+        if channel.readyState == .closed || channel.readyState == .closing { return .down }
+        switch peer.connectionState {
+        case .failed, .closed: return .down
+        case .disconnected: return .wavering
+        default: return .up
         }
     }
 

@@ -164,7 +164,7 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard let display = layout.first else { throw CaptureFailure("Main display capture required") }
         let mapping = Mapping(shotW: width, shotH: height, display: display)
         serial += 1
-        let record = FrameRecord(id: "f_\(serial)", mapping: mapping, layout: layout,
+        let record = FrameRecord(id: FrameRecord.name(serial), mapping: mapping, layout: layout,
                                  front: NSWorkspace.shared.frontmostApplication?.processIdentifier)
         let mark = bridge.lastClick.flatMap { mapping.toShot($0.x, $0.y) }.map { CGPoint(x: $0.x, y: $0.y) }
         // Compare the original pixels, ignoring the diagnostic overlay.
@@ -245,6 +245,9 @@ struct QuietFrames {
 }
 
 extension Capture {
+    // A coarse sample of the current screen, for noticing that something changed.
+    @MainActor package func fingerprint(region: CGRect? = nil) throws -> [UInt32] { Self.sample(try buffer(region:region)) }
+    package static func differs(_ old: [UInt32], _ new: [UInt32]) -> Bool { QuietFrames.differ(old,new) }
     static func sample(_ buffer: CVPixelBuffer) -> [UInt32] {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }

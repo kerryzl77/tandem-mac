@@ -25,6 +25,7 @@ import TandemSession
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        controller.loadMemory()
         handleTerminationSignals(register: { number, handler in
             // Never call AppKit or post key releases from a POSIX signal handler.
             signal(number,SIG_IGN)
@@ -107,6 +108,12 @@ import TandemSession
         for value in ["Low","Medium","High"] {
             add(value,#selector(reason),to:effort,checked:value.lowercased() == (defaults.string(forKey:"effort") ?? "medium"))
         }
+        let memory = NSMenu()
+        add("Memory",#selector(start)).submenu = memory
+        add("Remember Across Sessions",#selector(toggleMemory),to:memory,checked:Controller.memoryOn(defaults))
+        add("Show What Is Remembered…",#selector(showMemory),to:memory)
+        add("Edit or Remove Saved Items…",#selector(editMemory),to:memory)
+        add("Erase All Memory…",#selector(eraseMemory),to:memory)
         m.addItem(.separator())
         add("Show Session Logs",#selector(logs))
         add("Quit Tandem",#selector(quit)).keyEquivalent = "q"
@@ -141,6 +148,40 @@ import TandemSession
         controller.bubble.show(expanded:false)
         welcome.onDone = { [weak self] in self?.defaults.set(true,forKey:"welcomed") }
         welcome.show()
+    }
+    // A change applies to the next session. The running one keeps its tools.
+    private func tell(_ title: String, _ text: String) {
+        let note = NSAlert()
+        note.messageText = title
+        note.informativeText = text
+        note.runModal()
+    }
+    @objc private func toggleMemory() {
+        let on = !Controller.memoryOn(defaults)
+        if let problem = controller.setMemory(on) { tell("Memory was not changed",problem); return }
+        defaults.set(on,forKey:"memory")
+        menu()
+    }
+    @objc private func showMemory() { tell("Saved on this Mac",controller.memorySummary()) }
+    // The saved file is plain text. Change a line to edit it, delete a line's entry to forget it.
+    // Tandem reads the file again before the next session and before each save.
+    @objc private func editMemory() {
+        guard let file = controller.memory?.file, FileManager.default.fileExists(atPath:file.path) else {
+            tell("Nothing is saved yet","Tandem has no saved notes or task summaries on this Mac.")
+            return
+        }
+        let editor = URL(fileURLWithPath:"/System/Applications/TextEdit.app")
+        NSWorkspace.shared.open([file],withApplicationAt:editor,configuration:NSWorkspace.OpenConfiguration())
+    }
+    @objc private func eraseMemory() {
+        let ask = NSAlert()
+        ask.messageText = "Erase all saved memory?"
+        ask.informativeText = "This deletes every saved note and task summary on this Mac. It cannot be undone."
+        ask.addButton(withTitle:"Erase")
+        ask.addButton(withTitle:"Cancel")
+        guard ask.runModal() == .alertFirstButtonReturn else { return }
+        if let problem = controller.eraseMemory() { tell("Memory was not erased",problem) }
+        else { tell("Memory erased","Every saved note and task summary on this Mac was deleted.") }
     }
     @objc private func logs() {
         try? FileManager.default.createDirectory(at:Controller.logs,withIntermediateDirectories:true)

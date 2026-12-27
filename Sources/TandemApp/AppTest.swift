@@ -52,6 +52,7 @@ import TandemSession
         guard !key.isEmpty else { throw Failure("Missing debug credential") }
         c.credentials.useUntilQuit(key)
         guard let (request, stop) = recording else { return }
+        c.hasMicrophone = { true }  // The recording stands in for one.
         c.reviewRequest = { loop in
             loop.recordedStop = stop
             loop.beforeAct = { act in

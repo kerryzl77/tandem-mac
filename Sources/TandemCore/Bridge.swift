@@ -2,6 +2,10 @@ import AppKit
 import TandemInput
 
 public struct FrameRecord: Sendable, Equatable {
+    // A screenshot's name. The random part cannot be guessed, so a model that cites it has received it.
+    public static func name(_ serial: Int) -> String {
+        "f_\(serial)_" + String((0..<5).map { _ in "abcdefghjkmnpqrstuvwxyz23456789".randomElement()! })
+    }
     public let id: String
     public let mapping: Mapping
     public let layout: [DisplayGeometry]

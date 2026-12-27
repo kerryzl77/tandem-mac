@@ -184,11 +184,16 @@ import TandemInput
     #expect(!mute.isHidden && mute.isEnabled && mute.title == "Unmute")
     #expect(buttons.contains { !$0.isHidden && $0.title == "Stop" && $0.isEnabled })
     #expect(!buttons.contains { !$0.isHidden && ["Yes","No"].contains($0.title) })
-    let minimize = try #require(buttons.first { $0.title == "×" && !$0.isHidden })
-    var stopped = false
+    // × shows only under the pointer. It hides the composer and tells the app to end the session.
+    #expect(!buttons.contains { $0.title == "×" && !$0.isHidden })
+    bubble.hover(true)
+    let close = try #require(buttons.first { $0.title == "×" && !$0.isHidden })
+    var stopped = false, closed = 0
     bubble.cancel = { _ in stopped = true }
-    #expect(minimize.sendAction(minimize.action,to:minimize.target))
-    #expect(!stopped && output.string == "1 to 20")
+    bubble.close = { closed += 1 }
+    #expect(close.sendAction(close.action,to:close.target))
+    #expect(!stopped && closed == 1 && bubble.minimized && output.string == "1 to 20")
+    bubble.show(focus:true)
     bubble.render(.waiting,"Send?",confirming:true,active:true,microphoneMuted:false)
     #expect(mute.title == "Muted" && !mute.isEnabled)
     #expect(buttons.contains { !$0.isHidden && $0.title == "Stop" && $0.isEnabled })

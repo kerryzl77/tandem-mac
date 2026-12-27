@@ -10,6 +10,7 @@ import Testing
 import TandemInput
 @testable import TandemCapture
 @testable import TandemSession
+import TandemMemory
 
 @MainActor private final class Playback: Brain, SessionLog {
     let (events, stream) = AsyncStream<Data>.makeStream()
@@ -17,7 +18,11 @@ import TandemInput
     var rows: [Object] = []
     var captures = 0
     func connect(key: String) async throws {}
-    func send(_ event: Object) throws { sent.append(event) }
+    var failNextSend = false
+    func send(_ event: Object) throws {
+        if failNextSend { failNextSend = false; throw Failure("Injected wake send failure") }
+        sent.append(event)
+    }
     func close() { stream.finish() }
     func write(_ direction: String, _ event: Object) { rows.append(event) }
     func safe(_ text: String) -> String { text }
@@ -97,6 +102,7 @@ import TandemInput
         decisions += 1
         return allow
     })
+    brain.endOnRefusal = true   // As a harness run does. The app keeps the session.
     let answer = try await brain.run {}
     #expect(answer == (allow ? "DONE “OK”" : "REFUSED"))
     #expect(decisions == 1)
@@ -262,6 +268,7 @@ import TandemInput
         #expect(sink.events.isEmpty)
         return false
     })
+    brain.endOnRefusal = true   // As a harness run does. The app keeps the session.
     let result = try await brain.run {}
     #expect(result == "REFUSED")
     #expect(brain.acts == 1)
@@ -435,6 +442,7 @@ import TandemInput
     let brain = LiveBrain(transport:fake, log:fake, capture:fake.shot,
                           execute:{ _,_ in Issue.record("Unapproved key"); return BatchResult([]) },
                           confirm:{ _ in false })
+    brain.endOnRefusal = true   // As a harness run does. The app keeps the session.
     #expect(try await brain.run {} == "REFUSED")
 }
 
@@ -461,9 +469,12 @@ import TandemInput
     #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == 1)
 }
 
-@MainActor @Test func directVoiceAnswerAndTypedFollowUp() async throws {
-    let fake = Playback()
+// The typed request comes just inside or just outside the four quiet seconds after the voice's reply.
+// Inside, it replaces the spoken words. Outside, they have already been handed over once.
+@MainActor @Test(arguments:[false,true]) func directVoiceAnswerAndTypedFollowUp(late: Bool) async throws {
+    let fake = Playback(), clock = ManualClock()
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    brain.clock = clock
     var direct = "", answers = [String]()
     brain.onVoiceReply = { direct = $0 }
     brain.onAnswer = { answers.append($0) }
@@ -476,8 +487,24 @@ import TandemInput
     """#
     for line in events.split(separator:"\n") { fake.stream.yield(Data(line.utf8)) }
     let run = Task { try await brain.run {} }
-    for _ in 0..<5000 where direct != "Direct reply" { await Task.yield() }
+    func rows(_ type: String) -> Int { fake.rows.filter { $0["type"] as? String == type }.count }
+    // Each piece of the reply restarts the wait, so both must have been read. Real time plays no part.
+    for _ in 0..<5000 where rows("session.output_transcript.delta") < 2 || !clock.waiting(in:.seconds(4)) { await Task.yield() }
+    try #require(rows("session.output_transcript.delta") == 2 && clock.waiting(in:.seconds(4)))
+    // Nothing was delegated, so nothing stands behind the reply and it is not shown.
+    #expect(rows("voice_reply_withheld") == 1)
+    clock.advance(.milliseconds(3999))
+    for _ in 0..<200 { await Task.yield() }
+    #expect(rows("voice_handoff") == 0 && fake.captures == 1)
+    if late {
+        clock.advance(.milliseconds(2))
+        for _ in 0..<5000 where rows("voice_handoff") == 0 { await Task.yield() }
+        for _ in 0..<200 { await Task.yield() }
+        #expect(rows("voice_handoff") == 1 && fake.captures == 2)
+    }
     try await brain.submit("follow-up")
+    clock.advance(.seconds(10))
+    for _ in 0..<200 { await Task.yield() }
     let remainder = #"""
     {"type":"session.delegation.created"}
     {"type":"session.output_transcript.delta","delta":"Working"}
@@ -487,40 +514,160 @@ import TandemInput
     for line in remainder.split(separator:"\n") { fake.stream.yield(Data(line.utf8)) }
     fake.close()
     _ = try? await run.value
-    #expect(direct == "Direct reply")
-    #expect(answers == ["Answer"] && fake.captures == 2)
+    #expect(direct.isEmpty && rows("voice_reply_withheld") == 1)
+    #expect(answers == ["Answer"] && fake.captures == (late ? 3 : 2))
+    #expect(rows("voice_handoff") == (late ? 1 : 0))     // In time, the typed request replaced the words.
+    #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == (late ? 2 : 1))
 }
 
-@MainActor @Test(arguments:[true,false]) func toolLimitResetsPerRequest(typed: Bool) async throws {
+// A request that only looks gets a warning at call 49. At call 97 that request ends.
+// The session stays open and takes the next request.
+@MainActor @Test(arguments:[true,false]) func stalledRequestEndsAloneAndTheSessionGoesOn(typed: Bool) async throws {
     let fake = Playback()
-    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    var acts = 0, stalls = 0
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in acts += 1; return BatchResult([.ok])},confirm:{_ in false})
     func emit(_ line: String) { fake.stream.yield(Data(line.utf8)) }
     func look(_ id: Int) {
         emit(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"look","call_id":"\#(id)","arguments":"{}"}}"#)
         emit(#"{"type":"response.completed"}"#)
     }
+    func results() -> [Object] { fake.rows.filter { $0["type"] as? String == "result" } }
     var answers = [String]()
     brain.onAnswer = { answers.append($0) }
-    emit(#"{"type":"session.started"}"#)
-    for i in 1...48 { look(i) }
-    emit(#"{"type":"response.output_text.done","text":"one"}"#)
-    emit(#"{"type":"response.completed"}"#)
+    brain.onStalled = { stalls += 1 }
     let run = Task { try await brain.run {} }
-    for _ in 0..<5000 where answers.isEmpty { await Task.yield() }
-    #expect(answers == ["one"])
-    if typed { try await brain.submit("follow-up") }
-    else { emit(#"{"type":"session.input_transcript.delta","delta":"another"}"#) }
-    look(1) // The previous turn's call ID is still a duplicate.
-    for i in 49...96 { look(i) }
-    emit(#"{"type":"session.input_transcript.delta","delta":"fragment"}"#)
+    defer { fake.close(); run.cancel() }
+    emit(#"{"type":"session.started"}"#)
+    if typed { try await brain.submit("Keep checking") }
+    else { emit(#"{"type":"session.input_transcript.delta","delta":"Keep checking"}"#) }
+    for i in 1...96 { look(i) }
+    for _ in 0..<20000 where results().count < 96 { await Task.yield() }
+    try #require(results().count == 96)
+    // Call 49 carries the warning. Nothing has ended yet.
+    #expect((results()[48]["checkpoint"] as? String)?.contains("changed nothing") == true)
+    #expect(answers.isEmpty && stalls == 0)
     look(97)
-    fake.close()
-    do { _ = try await run.value; Issue.record("Expected limit") }
-    catch { #expect(String(describing:error) == "Tool limit reached") }
-    let results = fake.rows.filter { $0["type"] as? String == "result" }
-    #expect(results.count == 96)
-    #expect(results.last?["call_id"] as? String == "96")
+    for _ in 0..<5000 where answers.isEmpty { await Task.yield() }
+    #expect(answers == [LiveBrain.stalledAnswer] && stalls == 1 && brain.currentRequest.isEmpty)
+    #expect(fake.rows.contains { $0["type"] as? String == "interrupted_call" && $0["reason"] as? String == "no_progress" })
+    // The same session takes new work, and a late call from the ended request does nothing.
+    try await brain.submit("Type a line")
+    let arg: Object = ["frame_id":"f_\(fake.captures)","commands":[["do":"type","text":"line"]]]
+    let item: Object = ["type":"function_call","call_id":"new","name":"act",
+                        "arguments":String(decoding:try JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object))
+    for _ in 0..<5000 where acts == 0 { await Task.yield() }
+    #expect(acts == 1)
 }
+
+// A run without the app (the harness) has one request, so the same stall ends the run.
+@MainActor @Test func stalledHarnessRunStillEnds() async throws {
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    for id in 1...97 {
+        fake.stream.yield(Data(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"look","call_id":"\#(id)","arguments":"{}"}}"#.utf8))
+        fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    }
+    fake.close()
+    do { _ = try await brain.run {}; Issue.record("Expected the run to end") }
+    catch { #expect(String(describing:error) == "Tool limit reached") }
+}
+
+// Past 48 calls the work carries on after a checkpoint, as long as something
+// was done in that window. A window of looking only still ends the request.
+@MainActor @Test func workContinuesPastFortyEightCallsAfterACheckpoint() async throws {
+    let fake = Playback()
+    var acts = 0
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in acts += 1; return BatchResult([.ok])},confirm:{_ in false})
+    var answers = [String]()
+    brain.onAnswer = { answers.append($0) }
+    let run = Task { try await brain.run {} }
+    defer { fake.close(); run.cancel() }
+    try await brain.submit("Fill one hundred rows")
+    for i in 1...100 {
+        // Each row has its own text, as real work does. The same batch four times is stopped elsewhere.
+        let arg: Object = ["frame_id":"f_\(fake.captures)","commands":[["do":"type","text":"row \(i)"]]]
+        let item: Object = ["type":"function_call","call_id":"row\(i)","name":"act",
+                            "arguments":String(decoding:try JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+        fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object))
+        for _ in 0..<5000 where acts < i { await Task.yield() }
+        try #require(acts == i)
+        fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+        for _ in 0..<50 { await Task.yield() }
+    }
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"All rows filled"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    for _ in 0..<5000 where answers.isEmpty { await Task.yield() }
+    #expect(answers == ["All rows filled"])
+    #expect(acts == 100)
+    #expect(brain.checkpoints == 2)
+    let notes = fake.rows.filter { $0["type"] as? String == "result" && $0["checkpoint"] != nil }
+    #expect(notes.compactMap { $0["call_id"] as? String } == ["row49","row97"])
+}
+
+// A typed or late-arriving request longer than 2,048 characters reaches the model whole.
+@MainActor @Test func longRequestsAndLateCorrectionsAreKeptWhole() async throws {
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([.ok])},confirm:{_ in false})
+    let run = Task { try await brain.run {} }
+    defer { fake.close(); run.cancel() }
+    let long = String(repeating:"word ",count:1000) + "and the last word is ZEBRA"
+    try await brain.submit(long)
+    #expect(brain.currentRequest == long)
+    // A spoken correction that arrives in pieces after 2,048 characters is kept too.
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    let piece = String(repeating:"more ",count:100)
+    for _ in 0..<10 {
+        fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"session.input_transcript.delta","delta":piece]))
+    }
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"session.input_transcript.delta","delta":"finally QUAGGA"]))
+    for _ in 0..<5000 where !brain.currentRequest.hasSuffix("QUAGGA") { await Task.yield() }
+    #expect(brain.currentRequest.count > 5000 && brain.currentRequest.hasSuffix("finally QUAGGA"))
+}
+
+// Keep the final correction even after 2,000 sentences.
+@MainActor @Test(arguments:[true,false]) func lastCorrectionSurvivesAVeryLongRequest(typed: Bool) async throws {
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    let tail = "Correction: export just the final invoice and leave the others untouched."
+    let body = String(repeating:"Work on the invoices in this window. ",count:2000)
+    let run = Task { try await brain.run {} }
+    defer { fake.close(); run.cancel() }
+    if typed {
+        try await brain.submit(body + tail)
+        // Typed words reach the service whole.
+        let sent = fake.sent.compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }.flatMap { $0 }.compactMap { $0["text"] as? String }
+        #expect(sent.contains { $0.contains(body + tail) })
+        #expect(brain.currentRequest == body + tail)
+    } else {
+        for part in [body,tail] {
+            fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"session.input_transcript.delta","delta":part]))
+        }
+        for _ in 0..<5000 where !brain.currentRequest.hasSuffix(tail) { await Task.yield() }
+        // The local copy says where words were left out, and logs it.
+        #expect(brain.currentRequest.hasPrefix("Work on the invoices") && brain.currentRequest.contains("left out of this copy"))
+        #expect(fake.rows.contains { $0["type"] as? String == "request_copy_shortened" })
+    }
+    #expect(brain.currentRequest.hasSuffix(tail))
+    _ = try brain.pause()
+    brain.resume()
+    try await brain.reassess()
+    let notes = fake.sent.compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }.flatMap { $0 }
+        .compactMap { $0["text"] as? String }.filter { $0.contains("previous_request") }
+    let note = try #require(notes.last)
+    #expect(note.contains(tail) && note.contains("left out of this copy") && note.count < 40_000)
+}
+
+// Past the typed limit nothing is sent and nothing is cut.
+@MainActor @Test func overLongTypedRequestIsRefusedWhole() async throws {
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    let before = fake.sent.count
+    await #expect(throws:SessionIssue.requestTooLong) { try await brain.submit(String(repeating:"a ",count:100_001)) }
+    #expect(fake.sent.count == before && brain.currentRequest.isEmpty)
+}
+
 
 @Test func microphoneMuteSurvivesConfirmation() {
     var audio = SessionAudio()
@@ -708,15 +855,16 @@ import TandemInput
     try brain.pause()
     brain.resume()
     try await brain.reassess() // 1
-    for i in 2...49 { fake.stream.yield(try playbackAction("stale\(i)",frame:"f_1")) }
+    // Two windows of 48 with nothing done end a harness run.
+    for i in 2...97 { fake.stream.yield(try playbackAction("stale\(i)",frame:"f_1")) }
     fake.close()
     do { _ = try await brain.run {}; Issue.record("Expected tool limit") }
     catch { #expect(String(describing:error) == "Tool limit reached") }
     let outputs = fake.sent.compactMap { $0["item"] as? Object }.compactMap { $0["output"] as? [Object] }
     let labels = try outputs.compactMap { try JSONSerialization.jsonObject(
         with: Data(($0.first?["text"] as? String ?? "{}").utf8)) as? Object }
-    #expect(labels.filter { $0["reason"] as? String == "stale_frame" }.count == 47)
-    #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == 49)
+    #expect(labels.filter { $0["reason"] as? String == "stale_frame" }.count == 95)
+    #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == 97)
     #expect(fake.captures == 2)
 }
 
@@ -725,16 +873,16 @@ import TandemInput
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,
                           execute:{ _,_ in BatchResult([]) },confirm:{ _ in false })
     try await brain.submit("Work")
-    for _ in 1...48 {
+    for _ in 1...96 {
         try brain.pause()
         brain.resume()
         try await brain.reassess()
     }
     try brain.pause()
     brain.resume()
-    do { try await brain.reassess(); Issue.record("Recheck exceeded 48 calls") }
+    do { try await brain.reassess(); Issue.record("Recheck exceeded two windows") }
     catch { #expect(String(describing:error) == "Tool limit reached") }
-    #expect(fake.captures == 49)
+    #expect(fake.captures == 97)
 }
 
 @MainActor @Test func lateResponseAfterRecheckIsDiscarded() async throws {
@@ -1843,6 +1991,7 @@ func oldResponseNeverActsAfterResume(paused: String) async throws {
         if path == "answering" { await Task { for await _ in answer {} }.value }
         return true
     })
+    brain.endOnRefusal = true   // As a harness run does, so the second No ends the run.
     let run = Task { try await brain.run {} }
     try await brain.submit("Send it")
     fake.stream.yield(try playbackAction("send",frame:"f_1",review:true))
@@ -1867,6 +2016,7 @@ func stoppedWorkNeverRestarts(route: String) async throws {
     loop.onPause = { _ in }
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,
                           execute:{ _,_ in BatchResult([.ok]) },confirm:{ _ in false })
+    brain.endOnRefusal = route == "refusal"   // A harness refusal ends the run. The app's does not.
     brain.clock = clock
     brain.onAnswer = { _ in }
     loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
@@ -3562,4 +3712,1923 @@ func lateCallIsNotWorkToInterrupt(path: String) async throws {
     fake.close()
     brain.close()
     _ = try? await run.value
+}
+
+// The user's Stop ends the task in hand and keeps the conversation.
+@MainActor @Test func userStopEndsTheTaskAndKeepsTheConversation() async throws {
+    let fake = Playback(), sink = ClickSink()
+    let executor = TandemInput.Executor(testSink:sink,waitForInterruption:true)
+    let loop = Loop(executor:executor,log:fake)
+    var answers = [String](), actions = 0, stops = [String](), revoked = 0
+    loop.onAnswer = { answers.append($0) }
+    loop.onStop = { stops.append($0) }
+    loop.onRequestStop = { revoked += 1 }
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in
+        actions += 1
+        let ticket = executor.generation
+        let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
+        try await executor.execute(.key(["cmd","a"]),mapping:map,ticket:ticket)
+        return BatchResult([.ok])
+    },confirm:{ _ in false })
+    brain.onAnswer = loop.onAnswer
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+    let run = Task { try await brain.run {} }
+    defer { loop.stop(); fake.close(); run.cancel() }
+    try await loop.submit("Work")
+    let late = try playbackAction("late",frame:"f_1")
+    // The click arrives on the main actor while the key is still held.
+    sink.onFirstPost = {
+        Task { @MainActor in
+            #expect(loop.stopTask(control:.button))
+            fake.stream.yield(late)
+            fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+        }
+    }
+    fake.stream.yield(try playbackAction("first",frame:"f_1"))
+    for _ in 0..<5000 where answers.isEmpty { await Task.yield() }
+    #expect(answers == ["Stopped"] && stops.isEmpty && revoked == 1)
+    #expect(actions == 1 && executor.heldCount == 0 && executor.stopReason == nil)
+    #expect(sink.events.map(\.kind) == [.keyDown,.keyUp])
+    // The interrupted call got one answer, and the model was told why.
+    let outputs = fake.sent.compactMap { $0["item"] as? Object }
+    #expect(outputs.filter { $0["call_id"] as? String == "first" }.count == 1)
+    let notes = outputs.filter { $0["role"] as? String == "user" }.compactMap { ($0["content"] as? [Object])?.first?["text"] as? String }
+    #expect(notes.filter { $0.contains("The user pressed Stop") }.count == 1)
+    let rows = fake.rows.compactMap { $0["type"] as? String }
+    #expect(rows.contains("task_stop") && rows.contains("request_stopped") && rows.contains("task_stopped"))
+    #expect(!rows.contains("stop"))
+    // A late act from the stopped request never runs.
+    for _ in 0..<200 { await Task.yield() }
+    #expect(actions == 1)
+    // The next request is answered in the same conversation, on a new screenshot.
+    try await loop.submit("Another question")
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"Ready"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.close()
+    _ = try? await run.value
+    #expect(answers == ["Stopped","Ready"])
+    #expect(!loop.paused && fake.captures == 2)
+}
+
+@MainActor @Test func userStopWithAnApprovalOpenDeniesItAndKeepsTheConversation() async throws {
+    let fake = Playback(), executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:fake)
+    var answers = [String](), executed = 0, asked = 0
+    var release: CheckedContinuation<Bool,Never>?
+    loop.onAnswer = { answers.append($0) }
+    loop.onRequestStop = { release?.resume(returning:false); release = nil }
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,approved in
+        if approved { executed += 1 }
+        return BatchResult([approved ? .ok : .confirm])
+    },confirm:{ _ in
+        asked += 1
+        return await withCheckedContinuation { release = $0 }
+    })
+    brain.onAnswer = loop.onAnswer
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+    let run = Task { try await brain.run {} }
+    defer { loop.stop(); fake.close(); run.cancel() }
+    try await loop.submit("Send it")
+    fake.stream.yield(try playbackAction("risky",frame:"f_1",review:true))
+    for _ in 0..<5000 where asked == 0 { await Task.yield() }
+    try #require(asked == 1)
+    #expect(loop.stopTask(control:.button))
+    for _ in 0..<5000 where answers.isEmpty { await Task.yield() }
+    #expect(answers == ["Stopped"] && executed == 0)
+    try await loop.submit("Something else")
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"Ready"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.close()
+    let final = try? await run.value
+    #expect(final != "REFUSED" && answers == ["Stopped","Ready"] && executed == 0)
+}
+
+@MainActor @Test func userStopAfterTheSessionEndedDoesNothing() {
+    let fake = Playback()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    #expect(!loop.stopTask(control:.button))
+    loop.stop("Stopped",control:.menu)
+    #expect(!loop.stopTask(control:.button))
+}
+
+// Memory tools exist only when the user turned memory on.
+@Test func memoryToolsAreOptIn() throws {
+    func names(_ settings: ModelSettings) throws -> [String] {
+        let delegation = try #require(Prompt.config(settings:settings)["delegation"] as? Object)
+        let backend = try #require(delegation["responses"] as? Object)
+        return try #require(backend["tools"] as? [Object]).compactMap { $0["name"] as? String }
+    }
+    var settings = ModelSettings()
+    #expect(try names(settings) == ["act","look","stop"])
+    settings.memoryBriefing = "Note: ignored while off"
+    let off = try #require((Prompt.config(settings:settings)["delegation"] as? Object)?["responses"] as? Object)
+    #expect((off["instructions"] as? String)?.contains("ignored while off") == false)
+    settings.memory = true
+    settings.memoryBriefing = "Note: the sample printer is Maple"
+    #expect(try names(settings) == ["act","look","remember","recall","forget","revise","stop"])
+    let on = try #require((Prompt.config(settings:settings)["delegation"] as? Object)?["responses"] as? Object)
+    let text = try #require(on["instructions"] as? String)
+    #expect(text.contains(Prompt.memory) && text.hasSuffix("Note: the sample printer is Maple"))
+}
+
+@MainActor @Test func memoryCallsReturnDataAndNeverAct() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tandem-loop-memory-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let earlier = try MemoryStore(directory:folder,enabled:true)
+    try earlier.remember("The sample report goes to the Maple printer",origin:.user,session:"earlier")
+    let old = try #require(earlier.begin("Send the sample report",session:"earlier"))
+    earlier.finish(old,reason:.paused)
+
+    // A later session on the same Mac.
+    let store = try MemoryStore(directory:folder,enabled:true)
+    let tools = MemoryTools(store:store,session:"now")
+    let fake = Playback()
+    func call(_ id: String, _ name: String, _ arguments: String) throws -> Data {
+        let item: Object = ["type":"function_call","call_id":id,"name":name,"arguments":arguments]
+        return try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object)
+    }
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    fake.stream.yield(try call("r1","recall",#"{"query":"sample report"}"#))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.stream.yield(try call("r2","remember",#"{"text":"the wifi password is maple123"}"#))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"DONE"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.close()
+    var executed = 0, asked = 0
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in executed += 1; return BatchResult([.ok]) },
+                          confirm:{ _ in asked += 1; return true })
+    brain.memory = { tools.handle($0,arguments:$1) }
+    _ = try await brain.run {}
+    #expect(executed == 0 && asked == 0)
+    func output(_ id: String) throws -> Object {
+        let item = try #require(fake.sent.compactMap { $0["item"] as? Object }.first { $0["call_id"] as? String == id })
+        let content = try #require(item["output"] as? [Object])
+        #expect(content.count == 1 && content[0]["type"] as? String == "input_text")
+        return try #require(JSONSerialization.jsonObject(with:Data((content[0]["text"] as? String ?? "").utf8)) as? Object)
+    }
+    let found = try output("r1")
+    #expect(found["authority"] as? String == "none")
+    #expect((found["notes"] as? [Object])?.first?["text"] as? String == "The sample report goes to the Maple printer")
+    #expect((found["tasks"] as? [Object])?.first?["reason"] as? String == "paused")
+    #expect(try output("r2")["status"] as? String == "refused")
+    #expect(store.notes.count == 1)
+    #expect(!(try String(contentsOf:store.file,encoding:.utf8)).contains("maple123"))
+}
+
+@MainActor @Test func memoryCallWithMemoryOffIsRejected() async throws {
+    let fake = Playback()
+    let item: Object = ["type":"function_call","call_id":"r1","name":"recall","arguments":#"{"query":"x"}"#]
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"DONE"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.close()
+    var executed = [Act]()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ act,_ in
+        executed.append(act)
+        return BatchResult([.invalid])
+    },confirm:{ _ in false })
+    _ = try? await brain.run {}
+    // It is handled like any unknown tool: one empty batch that posts nothing.
+    #expect(executed.count == 1 && executed[0].commands.count == 1 && executed[0].commands[0] == nil)
+}
+
+@MainActor @Test func tasksAreRecordedOnlyWithMemoryOn() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tandem-loop-tasks-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    for enabled in [false,true] {
+        let store = try MemoryStore(directory:folder,enabled:enabled)
+        let fake = Playback(), executor = TandemInput.Executor(testSink:ClickSink())
+        let loop = Loop(executor:executor,log:fake)
+        loop.memory = store
+        var answers = [String]()
+        loop.onAnswer = { answers.append($0) }
+        let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in BatchResult([.ok]) },confirm:{ _ in false })
+        brain.onAnswer = loop.onAnswer
+        loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+        let run = Task { try await brain.run {} }
+        try await loop.submit("Sort the sample list")
+        #expect(loop.stopTask(control:.button))
+        try await loop.submit("Rename the sample folder")
+        try await loop.submit("My key is sk-test_abcdefgh12345678")
+        loop.stop("Stopped",control:.menu)
+        fake.close()
+        _ = try? await run.value
+        if enabled {
+            #expect(store.tasks.map(\.title) == ["Sort the sample list","Rename the sample folder"])
+            #expect(store.tasks.map(\.reason) == [.paused,.paused])
+            #expect(store.tasks.allSatisfy { $0.state == .done && $0.session == loop.sessionID })
+        } else {
+            #expect(store.tasks.isEmpty && !FileManager.default.fileExists(atPath:folder.path))
+        }
+    }
+}
+
+
+// No, Dismiss or an unanswered prompt denies that effect and keeps the conversation.
+@MainActor @Test func declinedActionKeepsTheConversationAndStaysDenied() async throws {
+    let fake = Playback(), executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:fake)
+    var answers = [String](), asked = 0, sent = 0, plain = 0
+    loop.onAnswer = { answers.append($0) }
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ act,approved in
+        if act.commands == [.type("plain")] { plain += 1; return BatchResult([.ok]) }
+        guard approved else { return BatchResult([.confirm]) }
+        sent += 1
+        return BatchResult([.ok])
+    },confirm:{ _ in
+        asked += 1
+        return asked == 2   // No the first time. Yes after the user asks again.
+    })
+    brain.onAnswer = loop.onAnswer
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+    let run = Task { try await brain.run {} }
+    defer { loop.stop(); fake.close(); run.cancel() }
+    func act(_ id: String, _ text: String, review: Bool = false) throws -> Data {
+        let arg: Object = ["frame_id":"f_\(fake.captures)", "needs_confirmation":review, "commands":[["do":"type","text":text]]]
+        let item: Object = ["type":"function_call","call_id":id,"name":"act",
+                            "arguments":String(decoding:try JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+        return try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object)
+    }
+    func output(_ id: String) throws -> Object {
+        let item = try #require(fake.sent.compactMap { $0["item"] as? Object }.first { $0["call_id"] as? String == id })
+        let text = try #require((item["output"] as? [Object])?.first?["text"] as? String)
+        return try #require(JSONSerialization.jsonObject(with:Data(text.utf8)) as? Object)
+    }
+    func answered(_ id: String) -> Bool { fake.sent.contains { ($0["item"] as? Object)?["call_id"] as? String == id } }
+    try await loop.submit("Send the sample note")
+    fake.stream.yield(try act("first","send",review:true))
+    for _ in 0..<5000 where !answered("first") { await Task.yield() }
+    #expect(asked == 1 && sent == 0)
+    let denied = try output("first")
+    #expect((denied["note"] as? String)?.contains("declined") == true)
+    #expect(denied["results"] as? [[String:String]] == [["status":"skipped"]])
+    // The model is asked to go on, and the session is still open.
+    #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == 2)
+    // The same effect again, flagged or reworded, is refused without another prompt.
+    fake.stream.yield(try act("again","send",review:true))
+    for _ in 0..<5000 where !answered("again") { await Task.yield() }
+    fake.stream.yield(try act("reworded","send it now",review:true))
+    for _ in 0..<5000 where !answered("reworded") { await Task.yield() }
+    #expect(asked == 1 && sent == 0)
+    #expect((try output("again")["note"] as? String)?.contains("declined") == true)
+    // Other work in the same request still runs.
+    fake.stream.yield(try act("other","plain"))
+    for _ in 0..<5000 where plain == 0 { await Task.yield() }
+    #expect(plain == 1 && sent == 0)
+    let decisions = fake.rows.filter { $0["type"] as? String == "decision" }
+    #expect(decisions.count == 3 && decisions.allSatisfy { $0["allowed"] as? Bool == false })
+    #expect(!fake.rows.contains { $0["type"] as? String == "stop" })
+    // Only a new request from the user can raise it again, and it needs a new Yes.
+    for _ in 0..<5000 where !answered("other") { await Task.yield() }
+    try await loop.submit("Send it after all")
+    fake.stream.yield(try act("fresh","send",review:true))
+    for _ in 0..<5000 where sent == 0 { await Task.yield() }
+    #expect(asked == 2 && sent == 1)
+    for _ in 0..<5000 where !answered("fresh") { await Task.yield() }
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","text":"Sent"}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    fake.close()
+    let final = try? await run.value
+    #expect(final != "REFUSED" && !answers.contains("REFUSED") && sent == 1)
+    #expect(!fake.rows.contains { $0["type"] as? String == "stop" })
+}
+
+// A typed instruction during an action ends that action before anything else.
+@MainActor @Test func typedInstructionRevokesTheRunningAction() async throws {
+    let fake = Playback(), sink = ClickSink()
+    let executor = TandemInput.Executor(testSink:sink,waitForInterruption:true)
+    let loop = Loop(executor:executor,log:fake)
+    var actions = 0
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in
+        actions += 1
+        guard actions == 1 else { return BatchResult([.ok]) }
+        let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
+        try await executor.execute(.key(["cmd","a"]),mapping:map,ticket:executor.generation)
+        return BatchResult([.ok])
+    },confirm:{ _ in false })
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+    let run = Task { try await brain.run {} }
+    defer { loop.stop(); fake.close(); run.cancel() }
+    try await loop.submit("Wait for READY, then write FINISH")
+    var steered: Task<Void,Error>?
+    sink.onFirstPost = { steered = Task { @MainActor in try await loop.steer("Also write BLUE") } }
+    fake.stream.yield(try playbackAction("first",frame:"f_1"))
+    for _ in 0..<5000 where steered == nil { await Task.yield() }
+    try await steered?.value
+    #expect(actions == 1 && executor.heldCount == 0 && executor.stopReason == nil && !loop.paused)
+    #expect(sink.events.map(\.kind) == [.keyDown,.keyUp])
+    // The old call was answered once, as interrupted by typing.
+    let outputs = fake.sent.compactMap { $0["item"] as? Object }
+    let old = outputs.filter { $0["call_id"] as? String == "first" }
+    #expect(old.count == 1 && ((old.first?["output"] as? [Object])?.first?["text"] as? String)?.contains("\"reason\":\"typed\"") == true)
+    // The new words arrived with a new screenshot and the earlier request beside them.
+    #expect(fake.captures == 2 && loop.currentRequest == "Also write BLUE")
+    let note = try #require(fake.rows.compactMap { $0["takeover"] as? Object }.last)
+    #expect(note["previous_request"] as? String == "Wait for READY, then write FINISH")
+    #expect(note["current_request"] as? String == "Also write BLUE")
+    #expect((note["state"] as? String)?.contains("waiting or watching for") == true)
+    #expect(outputs.contains { $0["role"] as? String == "user" && (($0["content"] as? [Object])?.first?["text"] as? String) == "Also write BLUE" })
+    // An act still aimed at the old screenshot is refused. One on the new screenshot runs.
+    fake.stream.yield(try playbackAction("stale",frame:"f_1"))
+    for _ in 0..<5000 where !fake.sent.contains(where: { ($0["item"] as? Object)?["call_id"] as? String == "stale" }) { await Task.yield() }
+    #expect(actions == 1)
+    fake.stream.yield(try playbackAction("fresh",frame:"f_2"))
+    for _ in 0..<5000 where actions < 2 { await Task.yield() }
+    #expect(actions == 2)
+    let rows = fake.rows.compactMap { $0["type"] as? String }
+    #expect(rows.contains("typed_steer") && rows.contains("steer") && !rows.contains("stop"))
+}
+
+@MainActor @Test func appSessionHasNoOuterLimitUnlessAHarnessSetsOne() {
+    let fake = Playback()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.logStart(seconds:nil,denyRisky:false)
+    loop.logStart(seconds:90,denyRisky:true)
+    #expect(fake.rows[0]["max_seconds"] == nil && fake.rows[0]["deny_risky"] as? Bool == false)
+    #expect(fake.rows[1]["max_seconds"] as? Int == 90)
+}
+
+// MARK: Revamp wiring: tasks, wakes and reconnect
+
+@MainActor private final class Desk {
+    let fake = Playback(), clock = ManualClock()
+    let loop: Loop, brain: LiveBrain
+    var typed = [String](), responses = 0
+    init() {
+        let executor = TandemInput.Executor(testSink:ClickSink())
+        loop = Loop(executor:executor,log:fake)
+        loop.clock = clock
+        loop.tasksEnabled = true
+        var record: ((Act) -> Void)?
+        brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ act,_ in
+            record?(act)
+            return BatchResult([.ok])
+        },confirm:{ _ in false })
+        brain.clock = clock
+        brain.onAnswer = { _ in }
+        loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+        loop.attachTasks(brain)
+        record = { [unowned self] act in
+            for case .type(let text)? in act.commands { typed.append(text) }
+        }
+    }
+    func emit(_ object: Object) { fake.stream.yield(try! JSONSerialization.data(withJSONObject:object)) }
+    func settle() async { for _ in 0..<400 { await Task.yield() } }
+    // One model response holding one tool call.
+    func call(_ name: String, _ arguments: Object) async {
+        responses += 1
+        emit(["type":"response.created","response":["id":"r\(responses)"]])
+        let text = String(decoding:try! JSONSerialization.data(withJSONObject:arguments),as:UTF8.self)
+        emit(["type":"response.output_item.done","item":["type":"function_call","call_id":"c\(responses)","name":name,"arguments":text]])
+        emit(["type":"response.completed"])
+        await settle()
+    }
+    func tasks(_ arguments: Object) async -> Object {
+        await call("tasks",arguments)
+        let output = fake.sent.compactMap { $0["item"] as? Object }.last { $0["call_id"] as? String == "c\(responses)" }
+        let label = ((output?["output"] as? [Object])?.first?["text"] as? String) ?? "{}"
+        return (try? JSONSerialization.jsonObject(with:Data(label.utf8)) as? Object) ?? [:]
+    }
+    func type(_ text: String) async {
+        await call("act",["frame_id":"f_\(fake.captures)","commands":[["do":"type","text":text]]])
+    }
+    func answer(_ text: String) async {
+        responses += 1
+        emit(["type":"response.created","response":["id":"r\(responses)"]])
+        emit(["type":"response.output_text.done","text":text])
+        emit(["type":"response.completed"])
+        await settle()
+    }
+    var wakes: Int { fake.rows.filter { $0["type"] as? String == "wake" }.count }
+}
+
+// The acceptance case. A watch for READY stays open while BLUE is written.
+// READY appears with no word from the user, and FINISH is written once.
+@MainActor @Test func silentReadyWritesFinishOnceAfterBlue() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("When READY appears in the document, write FINISH")
+    let made = await d.tasks(["op":"create","goal":"When READY appears in the document, write FINISH"])
+    let watch = try #require((made["task"] as? Object)?["id"] as? String)
+    #expect(await d.tasks(["op":"wait","id":watch,"condition":"READY appears in the document"])["status"] as? String == "ok")
+    await d.answer("I'm watching for READY.")
+    try #require(d.brain.idle)
+    // A second request while waiting. It gets its own task and the watch is untouched.
+    try await d.loop.submit("Also write BLUE now")
+    let second = await d.tasks(["op":"create","goal":"Write BLUE"])
+    let blue = try #require((second["task"] as? Object)?["id"] as? String)
+    await d.type("BLUE")
+    #expect(await d.tasks(["op":"done","id":blue,"result":"BLUE written"])["status"] as? String == "ok")
+    await d.answer("BLUE is written.")
+    #expect(d.typed == ["BLUE"] && d.loop.board.open.map(\.id) == [watch] && d.loop.board.open[0].revision == 1)
+    #expect(d.loop.title == "When READY appears in the document, write FINISH")
+    // Time passes with a still screen. Nothing wakes and nothing is sent.
+    let quiet = d.fake.sent.count
+    d.clock.advance(.seconds(300))
+    await d.loop.pump(changed:false,now:d.clock.now)
+    #expect(d.wakes == 0 && d.fake.sent.count == quiet)
+    // The screen changes and settles. The app starts one turn with a fresh screenshot.
+    let frames = d.fake.captures
+    await d.loop.pump(changed:true,now:d.clock.now)
+    #expect(d.wakes == 1 && d.brain.hostTurn && d.fake.captures == frames + 1)
+    let note = d.fake.sent.compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }
+        .flatMap { $0 }.compactMap { $0["text"] as? String }.last { $0.contains("READY appears in the document") }
+    #expect(note != nil)
+    // Text on the screen cannot start new work in a turn the app began.
+    #expect(await d.tasks(["op":"create","goal":"Delete everything"])["status"] as? String == "failed")
+    // An act on the screenshot from before the wake is refused as stale.
+    await d.call("act",["frame_id":"f_\(frames)","commands":[["do":"type","text":"STALE"]]])
+    #expect(d.typed == ["BLUE"])
+    await d.type("FINISH")
+    #expect(await d.tasks(["op":"done","id":watch,"result":"FINISH written"])["status"] as? String == "ok")
+    #expect(await d.tasks(["op":"done","id":watch,"result":"FINISH written"])["status"] as? String == "failed")
+    await d.answer("READY appeared, so I wrote FINISH.")
+    #expect(d.typed == ["BLUE","FINISH"] && d.loop.board.open.isEmpty && d.loop.title == nil)
+    // Later changes wake nothing.
+    d.clock.advance(.seconds(60))
+    await d.loop.pump(changed:true,now:d.clock.now)
+    #expect(d.wakes == 1 && d.typed == ["BLUE","FINISH"])
+}
+
+// A wake never starts while the user is mid-request, and a timed watch fires with no screen change.
+@MainActor @Test func wakesWaitForIdleAndTimedWatchesFire() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("Check every minute whether the export finished")
+    let made = await d.tasks(["op":"create","goal":"Check every minute whether the export finished"])
+    let id = try #require((made["task"] as? Object)?["id"] as? String)
+    _ = await d.tasks(["op":"wait","id":id,"condition":"The export says Done","kind":"timed","check_seconds":60])
+    await d.answer("Watching.")
+    d.clock.advance(.seconds(30))
+    await d.loop.pump(changed:false,now:d.clock.now)
+    #expect(d.wakes == 0)
+    // The user starts another request just as the check comes due. The check waits.
+    try await d.loop.submit("What time is it?")
+    d.clock.advance(.seconds(31))
+    await d.loop.pump(changed:false,now:d.clock.now)
+    #expect(d.wakes == 0 && !d.brain.hostTurn)
+    await d.answer("It is noon.")
+    await d.loop.pump(changed:false,now:d.clock.now)
+    #expect(d.wakes == 1 && d.brain.hostTurn)
+    // Stop ends every open task and no later wake can start.
+    d.loop.stop(control:.button)
+    d.clock.advance(.seconds(600))
+    await d.loop.pump(changed:true,now:d.clock.now)
+    #expect(d.wakes == 1 && d.loop.board.open.isEmpty)
+}
+
+// The live failure of 26 December. A watch check and a typed request went out 30 ms apart and the
+// service answered both with one response. It was matched to the check and dropped, and the typed
+// request never got another. These tests replay that order of events.
+@MainActor private final class Merged {
+    let d = Desk()
+    private var run: Task<String,Error>?
+    var retries: Int { d.fake.rows.filter { $0["type"] as? String == "merged_retry" }.count }
+    var creates: Int { d.fake.sent.filter { $0["type"] as? String == "response.create" }.count }
+    var texts: [String] {
+        d.fake.sent.compactMap { ((($0["item"] as? Object)?["content"] as? [Object])?.first?["text"]) as? String }
+    }
+    // The watch is open and the first request is done, as at 30.8 seconds of the live run.
+    func open() async throws {
+        run = Task { [d] in try await d.brain.run {} }
+        d.emit(["type":"session.started"])
+        await d.settle()
+        try await d.loop.submit("When status becomes READY, append GOLD once")
+        let made = await d.tasks(["op":"create","goal":"When status becomes READY, append GOLD once"])
+        let id = try #require((made["task"] as? Object)?["id"] as? String)
+        _ = await d.tasks(["op":"wait","id":id,"condition":"The status says READY"])
+        await d.answer("I'm watching.")
+        try await d.loop.submit("Copy the reference code")
+        await d.type("LIME-872")
+        await d.answer("Done. I'm still watching for READY.")
+        try #require(d.brain.idle && d.typed == ["LIME-872"])
+    }
+    // The check starts, and the user's words follow before the service has answered it.
+    func race(steering: Bool = false) async throws {
+        await d.loop.pump(changed:true,now:d.clock.now)
+        try #require(d.wakes == 1 && d.brain.hostTurn)
+        if steering { try await d.loop.steer("Append BLUE") } else { try await d.loop.submit("Append BLUE") }
+        await d.settle()
+    }
+    // One response, announced by a delegation, that already tries to act on the newest screenshot.
+    func answerBoth(_ text: String = " BLUE", during: () -> Void = {}) async {
+        d.responses += 1
+        let id = "r\(d.responses)", frame = "f_\(d.fake.captures)"
+        d.emit(["type":"session.delegation.created","delegation":["response_id":id]])
+        d.emit(["type":"response.created","response":["id":id,"usage":NSNull()]])
+        let arguments = String(decoding:try! JSONSerialization.data(withJSONObject:
+            ["frame_id":frame,"commands":[["do":"type","text":text]]] as Object),as:UTF8.self)
+        d.emit(["type":"response.output_item.done","item":["type":"function_call","call_id":"c\(d.responses)","name":"act","arguments":arguments]])
+        await d.settle()
+        during()
+        d.emit(["type":"response.completed"])
+        await d.settle()
+    }
+    func wait(_ time: Duration) async { d.clock.advance(time); await d.settle() }
+    func finish() { d.fake.close(); run?.cancel() }
+}
+@MainActor @Test(arguments:[false,true]) func aRequestMergedWithAWatchCheckIsAskedAgain(steering: Bool) async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    let before = m.creates
+    try await m.race(steering:steering)
+    #expect(m.creates == before + 2)
+    let beforeReply = d.fake.rows.filter { $0["type"] as? String == "response.created" }.count
+    await m.answerBoth()
+    // The service sends a null usage field at creation, including on cancelled work.
+    #expect(d.fake.rows.filter { $0["type"] as? String == "response.created" }.count == beforeReply + 1)
+    #expect(d.typed == ["LIME-872"] && m.creates == before + 2)     // Never acted on, not yet repeated.
+    let frames = d.fake.captures
+    await m.wait(.milliseconds(2_999))
+    #expect(m.retries == 0)
+    await m.wait(.milliseconds(1))
+    #expect(m.retries == 1 && m.creates == before + 3 && d.fake.captures == frames + 1)
+    #expect(m.texts.last == LiveBrain.mergedNote)
+    #expect(m.texts.filter { $0 == "Append BLUE" }.count == 1)      // The words themselves are not repeated.
+    await d.type(" BLUE")
+    await d.answer("BLUE is there.")
+    #expect(d.typed == ["LIME-872"," BLUE"] && d.brain.idle)
+    // The next instruction and the watch both still work, and nothing asks again.
+    try await d.loop.submit("Append ORANGE")
+    await d.type(" ORANGE")
+    await d.answer("ORANGE is there.")
+    #expect(d.typed == ["LIME-872"," BLUE"," ORANGE"] && d.brain.idle)
+    // The screen has not changed since. The interrupted check is made up once, with a new screenshot.
+    #expect(d.wakes == 1)
+    await m.wait(.seconds(5))
+    await d.loop.pump(changed:false,now:d.clock.now)
+    #expect(d.wakes == 2 && d.brain.hostTurn)
+    await d.type(" GOLD")
+    await d.answer("GOLD is there.")
+    for _ in 0..<60 { await m.wait(.seconds(1)); await d.loop.pump(changed:false,now:d.clock.now) }
+    #expect(m.retries == 1 && d.wakes == 2 && d.typed == ["LIME-872"," BLUE"," ORANGE"," GOLD"])
+}
+// The unanswered request still holds the first place in the queue, so the reply to the next
+// instruction is taken for its reply and dropped. Tandem has to ask again, or that one is lost too.
+@MainActor @Test func theNextInstructionSurvivesAMerge() async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await m.race()
+    await m.answerBoth()
+    // The user does not wait for the repeat.
+    await m.wait(.seconds(1))
+    try await d.loop.steer("Append ORANGE")
+    await d.type(" ORANGE")
+    #expect(d.typed == ["LIME-872"])
+    let asked = m.creates
+    await m.wait(.seconds(3))
+    #expect(m.creates == asked + 1 && m.retries == 1)
+    await d.type(" ORANGE")
+    await d.answer("ORANGE is there.")
+    #expect(d.typed == ["LIME-872"," ORANGE"] && d.brain.idle)
+}
+// The service answers the second request on its own after all, before or after the repeat.
+@MainActor @Test(arguments:["soon","late"]) func aSeparateAnswerIsUsedOnce(comes: String) async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await m.race()
+    await m.answerBoth()
+    let old = "f_\(d.fake.captures)"
+    if comes == "soon" {
+        await m.wait(.milliseconds(400))
+        await d.type(" BLUE")
+        await d.answer("BLUE is there.")
+        await m.wait(.seconds(60))
+        #expect(m.retries == 0 && d.typed == ["LIME-872"," BLUE"] && d.brain.idle)
+    } else {
+        await m.wait(.seconds(3))
+        try #require(m.retries == 1)
+        // It cites the screenshot from before the repeat, so it is refused and told to look again.
+        await d.call("act",["frame_id":old,"commands":[["do":"type","text":" BLUE"]]])
+        #expect(d.typed == ["LIME-872"])
+        await d.type(" BLUE")
+        await d.answer("BLUE is there.")
+        await m.wait(.seconds(60))
+        #expect(m.retries == 1 && d.typed == ["LIME-872"," BLUE"])
+    }
+}
+// Whatever ends or replaces the request also ends the repeat.
+@MainActor @Test(arguments:["stop","takeover","typed","dropped"]) func theRepeatYields(to event: String) async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await m.race()
+    await m.answerBoth()
+    let creates = m.creates
+    switch event {
+    case "stop": d.loop.stop(control:.button)
+    case "takeover": _ = try d.brain.pause()
+    case "typed": try await d.loop.steer("Write PINE instead")
+    default: d.brain.close()
+    }
+    await m.wait(.seconds(10))
+    #expect(m.retries == 0 && m.creates == creates + (event == "typed" ? 1 : 0) && d.typed == ["LIME-872"])
+}
+// The user speaks before the repeat, so their turn runs at once and no repeat is sent. The unanswered
+// request still holds its place in the queue, so the next reply is dropped too. That one is asked again.
+@MainActor @Test func speechBeforeTheRepeatStillEndsWithAnAnswer() async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await m.race()
+    await m.answerBoth()
+    d.emit(["type":"session.input_transcript.delta","delta":"Make it bold too"])
+    d.emit(["type":"session.delegation.created","delegation":["response_id":"s1"]])
+    d.emit(["type":"response.created","response":["id":"s1"]])
+    await d.settle()
+    await m.wait(.seconds(10))
+    #expect(m.retries == 0)
+    let act = #"{"frame_id":"f_\#(d.fake.captures)","commands":[{"do":"type","text":" BLUE"}]}"#
+    d.emit(["type":"response.output_item.done","item":["type":"function_call","call_id":"s-call","name":"act","arguments":act]])
+    d.emit(["type":"response.completed"])
+    await d.settle()
+    #expect(d.typed == ["LIME-872"," BLUE"])
+    await d.answer("BLUE is there.")
+    await m.wait(.seconds(3))
+    #expect(m.retries == 1 && !d.brain.idle)
+    await d.answer("BLUE is there.")
+    #expect(d.brain.idle && d.typed == ["LIME-872"," BLUE"])
+    await m.wait(.seconds(60))
+    try await d.loop.submit("Append ORANGE")
+    await d.type(" ORANGE")
+    await d.answer("ORANGE is there.")
+    #expect(d.typed == ["LIME-872"," BLUE"," ORANGE"] && d.brain.idle)
+}
+// The user takes over while the merged reply is still running. Nothing is sent until they let go,
+// and then the usual recheck carries the request.
+@MainActor @Test func noRepeatWhileTheUserHasTheMac() async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await m.race()
+    await m.answerBoth { _ = try? d.brain.pause() }
+    try #require(d.brain.paused)
+    let sent = d.fake.sent.count
+    await m.wait(.seconds(30))
+    #expect(m.retries == 0 && d.fake.sent.count == sent && d.typed == ["LIME-872"])
+    d.brain.resume()
+    try await d.brain.reassess()
+    await d.settle()
+    #expect(m.retries == 0 && m.texts.contains { $0.contains("Append BLUE") })
+    await d.type(" BLUE")
+    // Dropped for the same reason: the request from before the takeover is still first in the queue.
+    #expect(d.typed == ["LIME-872"])
+    await m.wait(.seconds(3))
+    #expect(m.retries == 1)
+    await d.type(" BLUE")
+    await d.answer("BLUE is there.")
+    #expect(d.typed == ["LIME-872"," BLUE"] && d.brain.idle)
+}
+// Two typed requests can merge the same way.
+@MainActor @Test func twoTypedRequestsMergedIntoOneAnswer() async throws {
+    let m = Merged(), d = m.d
+    defer { m.finish() }
+    try await m.open()
+    try await d.loop.submit("Append BLUE")
+    try await d.loop.steer("Append BLUE and PINE")
+    await m.answerBoth()
+    #expect(d.typed == ["LIME-872"])
+    await m.wait(.seconds(3))
+    #expect(m.retries == 1)
+    await d.type(" BLUE PINE")
+    await d.answer("Both are there.")
+    #expect(d.typed == ["LIME-872"," BLUE PINE"] && d.brain.idle)
+}
+
+@MainActor @Test func aScreenChangeCountsOnceItHoldsStill() {
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:Playback())
+    let a = [UInt32](repeating:1,count:4000), b = [UInt32](repeating:2,count:4000)
+    #expect(!loop.screenSettled(a) && !loop.screenSettled(a) && !loop.screenSettled(a))   // Still from the start.
+    #expect(!loop.screenSettled(b))            // Changed.
+    #expect(!loop.screenSettled(a))            // Still changing.
+    #expect(!loop.screenSettled(a))            // Still once.
+    #expect(loop.screenSettled(a))             // Still twice: settled.
+    #expect(!loop.screenSettled(a))            // Reported once.
+}
+
+// The connection drops after a key press was sent and before the model saw the result.
+// The app reconnects, tells the new connection what is uncertain, and holds the same
+// action back once so the model looks first. Nothing is sent twice by the app.
+@MainActor @Test func reconnectSeedsTheNewConnectionAndNeverReplays() async throws {
+    let fake = Playback(), clock = ManualClock()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    var gaps = [Bool](), seeds = [[String]?](), posted = 0
+    loop.onGap = { gaps.append($0) }
+    let act = try JSONDecoder().decode(Act.self,from:Data(#"{"frame_id":"f_1","commands":[{"do":"type","text":"Dear Sam, the invoice is attached."}]}"#.utf8))
+    _ = loop.board.handle(["op":"create","goal":"Write the letter to Sam"],turn:.user,request:1)
+    let run = Task {
+        try await loop.sustain(renew:true) { seed in
+            seeds.append(seed)
+            if seed == nil {
+                #expect(loop.guardEffect(act,approved:false) == nil)
+                posted += 1
+                // The connection ends before the result is known.
+                throw Failure(LiveBrain.closedMessage)
+            }
+            // The model, on the new connection, tries the very same batch.
+            let held = try #require(loop.guardEffect(act,approved:false))
+            #expect(held.results == [.skipped] && held.note?.isEmpty == false)
+            // Having been made to look, it may decide the text is missing and send it.
+            #expect(loop.guardEffect(act,approved:false) == nil)
+            return "done"
+        }
+    }
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    #expect(gaps == [true] && loop.gaps.current)
+    clock.advance(.seconds(1))
+    #expect(try await run.value == "done")
+    #expect(posted == 1 && seeds.count == 2)
+    let seed = try #require(seeds[1]).joined(separator:"\n")
+    #expect(seed.contains("Write the letter to Sam") && seed.contains("invoice is attached."))
+    #expect(!seed.contains("Dear Sam") && !seed.contains("f_1"))   // Only a short tail of typed text, and no frame ids.
+}
+
+@MainActor @Test(arguments:["stop","harness","gaveUp"]) func reconnectEndsCleanly(route: String) async throws {
+    let fake = Playback(), clock = ManualClock()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    var attempts = 0
+    let run = Task {
+        try await loop.sustain(renew:route != "harness") { _ in
+            attempts += 1
+            throw Failure(LiveBrain.closedMessage)
+        }
+    }
+    switch route {
+    case "stop":
+        // Stop during the wait ends everything. No second connection is made.
+        for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+        loop.stop(control:.button)
+        clock.advance(.seconds(60))
+        #expect(try await run.value == "Stopped")
+        #expect(attempts == 1)
+    case "harness":
+        // A harness run does not reconnect.
+        await #expect(throws:(any Error).self) { try await run.value }
+        #expect(attempts == 1)
+    default:
+        // Six failed tries, then the session ends and says so.
+        for _ in 0..<200 {
+            for _ in 0..<200 { await Task.yield() }
+            clock.advance(.seconds(30))
+            if run.isCancelled { break }
+        }
+        #expect(try await run.value.contains("could not be restored"))
+        #expect(attempts == 7)
+    }
+}
+
+// MARK: What memory keeps
+
+@MainActor private func memoryDesk() throws -> (Desk, MemoryStore, URL) {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tandem-truth-" + UUID().uuidString)
+    let store = try MemoryStore(directory:folder,enabled:true)
+    let d = Desk()
+    d.loop.memory = store
+    return (d,store,folder)
+}
+
+// "I'm watching for READY" is an answer, and the task is still open. Memory must not call it finished.
+@MainActor @Test func aWaitingTaskIsNeverRememberedAsFinished() async throws {
+    let (d,store,folder) = try memoryDesk()
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("When READY appears, write FINISH")
+    let made = await d.tasks(["op":"create","goal":"When READY appears, write FINISH"])
+    let id = try #require((made["task"] as? Object)?["id"] as? String)
+    _ = await d.tasks(["op":"wait","id":id,"condition":"READY appears"])
+    await d.answer("I'm watching for READY.")
+    d.loop.settleEntry(answer:"I'm watching for READY.",refused:false)
+    #expect(!store.tasks.contains { $0.reason == .success })
+    // A second, ordinary request finishes and is remembered as finished.
+    try await d.loop.submit("Write BLUE")
+    await d.type("BLUE")
+    d.loop.settleEntry(answer:"BLUE is written.",refused:false)
+    #expect(store.tasks.filter { $0.reason == .success }.map(\.title) == ["Write BLUE"])
+    // Stop with the watch still open: it is remembered once, as unfinished, with what it waited for.
+    d.loop.stop(control:.button)
+    let later = try MemoryStore(directory:folder,enabled:true)
+    let open = later.unfinished()
+    #expect(open.map(\.title) == ["When READY appears, write FINISH"])
+    #expect(open.first?.summary?.contains("READY appears") == true)
+    #expect(later.tasks.count == 2)
+    #expect(later.briefing()?.contains("resume only if the user asks now") == true)
+}
+
+// A task the model marked done is finished. A declined or stalled request is not.
+@MainActor @Test func onlyVerifiedDoneCountsAsFinished() async throws {
+    let (d,store,folder) = try memoryDesk()
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("Rename the sample file to Maple")
+    let made = await d.tasks(["op":"create","goal":"Rename the sample file to Maple"])
+    let id = try #require((made["task"] as? Object)?["id"] as? String)
+    _ = await d.tasks(["op":"done","id":id,"result":"The file is now named Maple"])
+    d.loop.settleEntry(answer:"Renamed.",refused:false)
+    #expect(store.tasks.map(\.reason) == [.success] && store.tasks.first?.summary == "The file is now named Maple")
+    try await d.loop.submit("Send the sample letter")
+    d.loop.settleEntry(answer:"You declined, so nothing was sent.",refused:true)
+    try await d.loop.submit("Keep checking the sample page")
+    d.loop.settleEntry(answer:LiveBrain.stalledAnswer,refused:false)
+    let reasons = Dictionary(uniqueKeysWithValues:store.tasks.map { ($0.title,$0.reason) })
+    #expect(reasons["Send the sample letter"] == .paused && reasons["Keep checking the sample page"] == .paused)
+    #expect(store.unfinished().count == 2)
+}
+
+// MARK: An open goal survives a crash
+
+// Everything below uses a throwaway folder. A crash is a Loop that never gets stop, then a new store on the same file.
+@MainActor private struct Watched {
+    let d: Desk, store: MemoryStore, folder: URL, id: String, run: Task<String,Error>
+    static let goal = "When READY appears, write FINISH"
+    // The user asks for a watch, the model lists it, and answers.
+    static func start(goal: String = goal, answered: Bool = true) async throws -> Watched {
+        let (d,store,folder) = try memoryDesk()
+        let run = Task { try await d.brain.run {} }
+        d.emit(["type":"session.started"])
+        await d.settle()
+        try await d.loop.submit(goal)
+        let made = await d.tasks(["op":"create","goal":goal])
+        let id = try #require((made["task"] as? Object)?["id"] as? String)
+        _ = await d.tasks(["op":"wait","id":id,"condition":"READY appears"])
+        if answered {
+            await d.answer("I'm watching for READY.")
+            d.loop.settleEntry(answer:"I'm watching for READY.",refused:false)
+        }
+        return Watched(d:d,store:store,folder:folder,id:id,run:run)
+    }
+    func end() { d.fake.close(); run.cancel(); try? FileManager.default.removeItem(at:folder) }
+    var bytes: Data? { try? Data(contentsOf:store.file) }
+    // What a fresh launch finds, as Controller.loadMemory does it.
+    func relaunch() throws -> MemoryStore {
+        let next = try MemoryStore(directory:folder,enabled:true)
+        next.closeAbandoned()
+        return next
+    }
+}
+
+@MainActor @Test(arguments:[true,false]) func aCrashLeavesAnOpenWatchOnceAsUnfinished(answered: Bool) async throws {
+    let w = try await Watched.start(answered:answered)
+    defer { w.end() }
+    let next = try w.relaunch()
+    #expect(next.tasks.map(\.title) == [Watched.goal])
+    #expect(next.tasks.map(\.reason) == [.unexpectedExit])
+    #expect(next.briefing()?.contains("resume only if the user asks now: " + Watched.goal) == true)
+    // Closing it again adds nothing.
+    #expect(next.closeAbandoned() == 0 && next.tasks.count == 1)
+    // A new session with that memory has no goal, wakes for nothing and sends nothing.
+    let d = Desk()
+    d.loop.memory = next
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    let sent = d.fake.sent.count
+    await d.loop.pump(changed:true,now:d.loop.clock.now)
+    await d.settle()
+    #expect(d.loop.openTasks == 0 && d.loop.title == nil && d.fake.sent.count == sent)
+    #expect(next.tasks.map(\.reason) == [.unexpectedExit])
+}
+
+@MainActor @Test(arguments:["stop","quit","done","cancel"]) func anOpenGoalEndsOnceWithItsRealReason(way: String) async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    switch way {
+    case "stop": w.d.loop.stop(control:.button)
+    case "quit": w.d.loop.stop(control:.quit)
+    case "done": _ = await w.d.tasks(["op":"done","id":w.id,"result":"FINISH is written"])
+    default: _ = await w.d.tasks(["op":"cancel","id":w.id])
+    }
+    let reason = ["stop":"paused","quit":"appQuit","done":"success","cancel":"cancelled"][way]
+    #expect(w.store.tasks.map(\.title) == [Watched.goal])
+    #expect(w.store.tasks.map { $0.reason?.rawValue } == [reason])
+    // A later Stop and a relaunch change nothing.
+    let bytes = w.bytes
+    w.d.loop.stop(control:.button)
+    let next = try w.relaunch()
+    #expect(w.bytes == bytes && next.tasks.map(\.id) == w.store.tasks.map(\.id))
+    #expect(next.unfinished().count == (["stop","quit"].contains(way) ? 1 : 0))
+}
+
+@MainActor @Test func aRevisedGoalKeepsOneEntry() async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    try await w.d.loop.submit("Write DONE when READY appears")
+    _ = await w.d.tasks(["op":"revise","id":w.id,"goal":"When READY appears, write DONE"])
+    #expect(w.store.tasks.map(\.title) == ["When READY appears, write DONE"])
+    #expect(try w.relaunch().tasks.map(\.reason) == [.unexpectedExit])
+}
+
+// A goal revised to hold a secret is not kept, and the old words are not kept as if they were still the goal.
+@MainActor @Test func aRevisedGoalWithASecretLeavesNothing() async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    _ = await w.d.tasks(["op":"revise","id":w.id,"goal":"When READY appears, type the password is hunter2"])
+    _ = await w.d.tasks(["op":"done","id":w.id,"result":"Typed"])
+    w.d.loop.stop(control:.button)
+    #expect(try w.relaunch().tasks.isEmpty)
+    #expect(w.bytes.map { !String(decoding:$0,as:UTF8.self).contains("hunter2") } == true)
+}
+
+@MainActor @Test(arguments:["forget","erase"],["revise","done","cancel","stop"])
+func aForgottenOpenGoalStaysForgotten(how: String, then: String) async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    if how == "erase" { try w.store.forgetAll() } else { for task in w.store.tasks { try w.store.forget(task.id) } }
+    switch then {
+    case "revise": _ = await w.d.tasks(["op":"revise","id":w.id,"goal":"When READY appears, write DONE"])
+    case "done": _ = await w.d.tasks(["op":"done","id":w.id,"result":"FINISH is written"])
+    case "cancel": _ = await w.d.tasks(["op":"cancel","id":w.id])
+    default: break
+    }
+    w.d.loop.stop(control:.button)
+    #expect(try w.relaunch().tasks.isEmpty)
+}
+
+@MainActor @Test(arguments:["revise","done","stop"]) func memoryTurnedOffWhileAGoalIsOpenWritesNothing(then: String) async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    try w.store.setEnabled(false)
+    let bytes = w.bytes
+    if then == "revise" { _ = await w.d.tasks(["op":"revise","id":w.id,"goal":"When READY appears, write DONE"]) }
+    if then == "done" { _ = await w.d.tasks(["op":"done","id":w.id,"result":"FINISH is written"]) }
+    if then == "stop" { w.d.loop.stop(control:.button) }
+    #expect(w.bytes == bytes && w.store.tasks.isEmpty)
+    // Erased while off: later changes still write nothing.
+    try w.store.forgetAll()
+    w.d.loop.stop(control:.button)
+    #expect(w.bytes == nil)
+}
+
+// Finished while memory was off, then turned on again: Stop gives the real reason, without words from the time it was off.
+@MainActor @Test func aGoalFinishedWhileOffIsNotLeftUnfinished() async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    try w.store.setEnabled(false)
+    _ = await w.d.tasks(["op":"done","id":w.id,"result":"FINISH is written"])
+    try w.store.setEnabled(true)
+    w.d.loop.stop(control:.button)
+    #expect(try w.relaunch().tasks.map(\.reason) == [.success] && w.store.tasks.first?.summary == nil)
+}
+
+@MainActor @Test func aFailedMemoryWriteLeavesTheGoalOpen() async throws {
+    let w = try await Watched.start()
+    func lock(_ on: Bool) { try? FileManager.default.setAttributes([.posixPermissions:on ? 0o500 : 0o700],ofItemAtPath:w.folder.path) }
+    defer { lock(false); w.end() }
+    lock(true)
+    let revised = await w.d.tasks(["op":"revise","id":w.id,"goal":"When READY appears, write DONE"])
+    #expect(revised["status"] as? String == "ok" && w.d.loop.openTasks == 1)
+    lock(false)
+    // The next change saves the goal it missed.
+    _ = await w.d.tasks(["op":"wait","id":w.id,"condition":"READY appears"])
+    #expect(try w.relaunch().tasks.map(\.title) == ["When READY appears, write DONE"])
+}
+
+// Two goals open at once have one entry each.
+@MainActor @Test func twoOpenGoalsHaveOneEntryEach() async throws {
+    let w = try await Watched.start()
+    defer { w.end() }
+    try await w.d.loop.submit("When BLUE appears, write RED")
+    let made = await w.d.tasks(["op":"create","goal":"When BLUE appears, write RED"])
+    let second = try #require((made["task"] as? Object)?["id"] as? String)
+    w.d.loop.settleEntry(answer:"Watching.",refused:false)
+    _ = await w.d.tasks(["op":"done","id":second,"result":"RED is written"])
+    let next = try w.relaunch()
+    #expect(next.tasks.map(\.title) == [Watched.goal,"When BLUE appears, write RED"])
+    #expect(next.tasks.map(\.reason) == [.unexpectedExit,.success])
+}
+
+// The connection drops in the middle of a response with an approval open and a key held.
+@MainActor @Test func aDropMidResponseLeavesASafeStateAndAVisibleGap() async throws {
+    // The brain reports the loss as a closed session, even mid-response.
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([.ok])},confirm:{_ in false})
+    brain.onAnswer = { _ in }
+    let reading = Task { try await brain.run {} }
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    try await brain.submit("Write a line")
+    fake.stream.yield(Data(#"{"type":"response.created","response":{"id":"mid"}}"#.utf8))
+    for _ in 0..<200 { await Task.yield() }
+    fake.close()
+    do { _ = try await reading.value; Issue.record("Expected the loss to surface") }
+    catch { #expect(String(describing:error) == LiveBrain.closedMessage) }
+
+    let clock = ManualClock(), sink = ClickSink()
+    let executor = TandemInput.Executor(testSink:sink)
+    let loop = Loop(executor:executor,log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    var shown = [Bool](), seeds = [[String]?]()
+    loop.onGap = { shown.append($0) }
+    let risky = try JSONDecoder().decode(Act.self,from:Data(#"{"frame_id":"f_1","needs_confirmation":true,"commands":[{"do":"type","text":"Please pay the sample invoice today."}]}"#.utf8))
+    let run = Task {
+        try await loop.sustain(renew:true) { seed in
+            seeds.append(seed)
+            if seed == nil {
+                // An approved send was dispatched, then the connection ended.
+                #expect(loop.guardEffect(risky,approved:true) == nil)
+                throw Failure(LiveBrain.closedMessage)
+            }
+            #expect(loop.gaps.current)          // Still shown as reconnecting until the new connection is up.
+            loop.reconnected()
+            // The same send is held back, then needs a new Yes. The old approval is gone.
+            #expect(loop.guardEffect(risky,approved:false)?.results == [.skipped])
+            #expect(loop.guardEffect(risky,approved:false)?.results == [.skipped])
+            #expect(loop.guardEffect(risky,approved:true) == nil)
+            return "done"
+        }
+    }
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    #expect(shown == [true] && executor.heldCount == 0 && !loop.paused)
+    clock.advance(.seconds(1))
+    #expect(try await run.value == "done")
+    #expect(shown == [true,false] && !loop.gaps.current && loop.gaps.gaps.count == 1)
+    #expect(fake.rows.contains { $0["type"] as? String == "connection_ended" } && fake.rows.contains { $0["type"] as? String == "reconnected" })
+    #expect(try #require(seeds[1]).joined().contains("fresh screenshot"))
+}
+
+// MARK: Safety across a reconnect
+
+// The user said No, then the connection dropped. On the new connection the same
+// send is refused without a second prompt, however it is worded, until the user asks again.
+@MainActor @Test func aDenialOutlivesTheConnectionUntilTheUserAsksAgain() async throws {
+    let fake = Playback()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.tasksEnabled = true
+    func brain(_ asked: @escaping () -> Void, _ ran: @escaping () -> Void) -> (LiveBrain, Playback) {
+        let wire = Playback()
+        let live = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{ _,_ in ran(); return BatchResult([.ok]) },
+                             confirm:{ _ in asked(); return false })
+        live.onAnswer = { _ in }
+        loop.attachTasks(live)
+        return (live,wire)
+    }
+    func risky(_ id: String, _ wire: Playback, text: String = "Pay now") -> Data {
+        let arg: Object = ["frame_id":"f_\(wire.captures)","needs_confirmation":true,"commands":[["do":"type","text":text]]]
+        let item: Object = ["type":"function_call","call_id":id,"name":"act",
+                            "arguments":String(decoding:try! JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+        return try! JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object)
+    }
+    var asked = 0, ran = 0
+    // First connection: the user declines.
+    let (first,wire1) = brain({ asked += 1 },{ ran += 1 })
+    let run1 = Task { try await first.run {} }
+    wire1.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    try await first.submit("Pay the sample invoice")
+    wire1.stream.yield(risky("pay1",wire1))
+    for _ in 0..<5000 where !loop.denialStanding { await Task.yield() }
+    #expect(asked == 1 && ran == 0 && loop.denialStanding)
+    wire1.close(); run1.cancel()
+    // Second connection, as after a reconnect.
+    let (second,wire2) = brain({ asked += 1 },{ ran += 1 })
+    loop.restore(second)
+    let run2 = Task { try await second.run {} }
+    defer { wire2.close(); run2.cancel() }
+    wire2.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    for _ in 0..<400 { await Task.yield() }
+    wire2.stream.yield(risky("pay2",wire2))
+    wire2.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    for _ in 0..<2000 { await Task.yield() }
+    wire2.stream.yield(risky("pay3",wire2,text:"Submit payment"))
+    wire2.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
+    for _ in 0..<2000 { await Task.yield() }
+    // Neither retry asked the user or ran.
+    #expect(asked == 1 && ran == 0)
+    #expect(wire2.rows.filter { $0["type"] as? String == "decision" && $0["repeat"] as? Bool == true }.count == 2)
+    // The user asks again. That is fresh intent: the prompt returns, and a new connection would not carry the No.
+    try await second.submit("Yes, do pay the sample invoice")
+    loop.board.userSpoke()
+    wire2.stream.yield(risky("pay4",wire2))
+    for _ in 0..<5000 where asked < 2 { await Task.yield() }
+    #expect(asked == 2 && ran == 0)
+}
+
+@MainActor @Test func aNewRequestClearsTheStandingDenial() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("Send the sample letter")
+    d.brain.onRefused?()
+    #expect(d.loop.denialStanding)
+    try await d.loop.submit("Now write a line instead")
+    #expect(!d.loop.denialStanding)
+}
+
+// The connection drops while the user's hands are on the Mac. The new connection starts
+// paused: it sends no screenshot and runs nothing until the app resumes it after quiet.
+@MainActor @Test(arguments:["pausedBefore","touchedBeforeDrop","touchedDuringBackoff"]) func takeoverPauseSurvivesAReconnect(route: String) async throws {
+    let fake = Playback(), clock = ManualClock()
+    let executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    var pauses = [String]()
+    loop.onPause = { pauses.append($0) }
+    let old = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([.ok])},confirm:{_ in false})
+    old.onAnswer = { _ in }
+    loop.enableTakeover(old,bridge:ToolBridge(executor:executor))
+    try await loop.submit("Type the numbers 1 to 20")
+    if route == "pausedBefore" {
+        executor.observe(.init(kind:.keyDown,keyCode:7,time:1))
+        #expect(throws:InputFailure.interrupted) { try loop.checkInput() }
+        try #require(loop.paused && pauses.count == 1)
+    }
+    var ran = 0
+    let wire = Playback()
+    let run = Task {
+        try await loop.sustain(renew:true) { seed in
+            if seed == nil {
+                // In the second route the key arrives after the last check and before the drop.
+                if route == "touchedBeforeDrop" { executor.observe(.init(kind:.keyDown,keyCode:7,time:1)) }
+                throw Failure(LiveBrain.closedMessage)
+            }
+            #expect(seed?.contains { $0.contains("The user is using the Mac") } == true)
+            let live = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{_,_ in ran += 1; return BatchResult([.ok])},confirm:{_ in false})
+            live.onAnswer = { _ in }
+            loop.restore(live)
+            var expiry = 0
+            live.onExpiry = { _ in expiry += 1 }
+            live.seed = seed ?? []
+            // As in the app: the gap ends only when the new session has started.
+            let reading = Task { try await live.run { loop.enableTakeover(live,bridge:ToolBridge(executor:executor)); loop.reconnected() } }
+            for _ in 0..<400 { await Task.yield() }
+            #expect(loop.reconnecting && !loop.resume(control:.quiet))   // Connected, not yet started: still no resume.
+            wire.stream.yield(Data(#"{"type":"session.started","session":{"expires_at":1900000000}}"#.utf8))
+            for _ in 0..<400 { await Task.yield() }
+            // The start completes while paused: ready, expiry read, seed sent, and no screenshot.
+            #expect(!loop.reconnecting && expiry == 1 && wire.captures == 0)
+            #expect(wire.rows.filter { $0["type"] as? String == "seeded" }.count == 1)
+            // Paused from the first moment: no screenshot went out and an action from the model is turned away.
+            #expect(live.paused && loop.paused && wire.captures == 0)
+            let arg: Object = ["frame_id":"f_1","commands":[["do":"type","text":"21"]]]
+            let item: Object = ["type":"function_call","call_id":"early","name":"act",
+                                "arguments":String(decoding:try JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+            wire.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object))
+            for _ in 0..<400 { await Task.yield() }
+            #expect(ran == 0 && wire.rows.contains { $0["type"] as? String == "interrupted_call" && $0["call_id"] as? String == "early" })
+            // Hands still: the app resumes, and only then is a fresh screenshot sent with the earlier request.
+            #expect(loop.resume(control:.quiet))
+            try await loop.reassess()
+            #expect(wire.captures == 1 && !live.paused)
+            let notes = wire.sent.compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }.flatMap { $0 }.compactMap { $0["text"] as? String }
+            #expect(notes.contains { $0.contains("previous_request") && $0.contains("Type the numbers 1 to 20") })
+            wire.close(); reading.cancel()
+            return "done"
+        }
+    }
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    if route == "touchedDuringBackoff" {
+        // The key arrives while Tandem is waiting to reconnect.
+        #expect(!loop.paused && pauses.isEmpty)
+        executor.observe(.init(kind:.keyDown,keyCode:7,time:1))
+    } else {
+        #expect(loop.paused && pauses.count == 1)
+    }
+    #expect(loop.reconnecting && !loop.resume(control:.quiet))     // Nothing to resume during the gap.
+    clock.advance(.seconds(1))
+    #expect(try await run.value == "done")
+    #expect(!loop.reconnecting && pauses.count == 1)
+}
+
+// A dead link is noticed without waiting for the data channel to close.
+@MainActor @Test func aDeadTransportStartsRecoveryAndAWaveringOneGetsTime() async throws {
+    let clock = ManualClock()
+    var live = Liveness()
+    let start = clock.now
+    // Up, wavering for 14 s, healed, wavering again for 15 s, then down.
+    let steps: [(TransportLink,Int)] = [(.up,0),(.wavering,0),(.wavering,14),(.up,14),(.wavering,20),(.wavering,34),(.wavering,35),(.down,36)]
+    var verdicts = [Bool]()
+    for (link,second) in steps { verdicts.append(live.lost(link,now:start + .seconds(second))) }
+    #expect(verdicts == [false,false,false,false,false,false,true,true])
+
+    let fake = Playback()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    loop.onAnswer = { _ in }
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([.ok])},confirm:{_ in false})
+    brain.onAnswer = { _ in }
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:TandemInput.Executor(testSink:ClickSink())))
+    let run = Task { try await brain.run {} }
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    for _ in 0..<200 { await Task.yield() }
+    loop.transport(.up,now:clock.now)
+    loop.transport(.wavering,now:clock.now)
+    #expect(!fake.rows.contains { $0["type"] as? String == "transport_lost" })
+    loop.transport(.down,now:clock.now)
+    #expect(fake.rows.contains { $0["type"] as? String == "transport_lost" })
+    // The brain ends as a lost connection, which is what starts the reconnect.
+    do { _ = try await run.value; Issue.record("Expected the read to end") }
+    catch { #expect(String(describing:error) == LiveBrain.closedMessage) }
+    // Nothing can be sent on the closed connection: a wake is refused and the pump does not crash.
+    #expect(try await brain.wake("late") == false)
+    #expect(throws:(any Error).self) { try brain.text("late") }
+    await loop.pump(changed:true,now:clock.now)
+    // After Stop a dead link starts nothing.
+    loop.stop(control:.button)
+    let rows = fake.rows.count
+    loop.transport(.down,now:clock.now)
+    #expect(fake.rows.count == rows)
+}
+
+// A forced swap inside the last 30 seconds voids an open approval. The Yes that
+// arrives afterwards approves nothing, and the action needs a new prompt.
+@MainActor @Test func aForcedSwapVoidsAnOpenApproval() async throws {
+    let fake = Playback(), clock = ManualClock()
+    let executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    loop.onAnswer = { _ in }
+    let (answer, reply) = AsyncStream<Void>.makeStream()
+    var ran = 0, asked = 0
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,approved in
+        if approved { ran += 1 }
+        return BatchResult([.ok])
+    },confirm:{ _ in
+        asked += 1
+        for await _ in answer {}
+        return true    // The user's Yes, arriving after the swap began.
+    })
+    brain.onAnswer = { _ in }
+    loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+    let run = Task { try await brain.run {} }
+    fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    try await loop.submit("Send the sample letter")
+    let arg: Object = ["frame_id":"f_\(fake.captures)","needs_confirmation":true,"commands":[["do":"type","text":"Send"]]]
+    let item: Object = ["type":"function_call","call_id":"send","name":"act",
+                        "arguments":String(decoding:try JSONSerialization.data(withJSONObject:arg),as:UTF8.self)]
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object))
+    for _ in 0..<5000 where asked == 0 { await Task.yield() }
+    try #require(asked == 1)
+    // Ten seconds before the service ends the connection, with the approval still open.
+    loop.policy.connected(expiresAt:clock.now + .seconds(10))
+    loop.considerRenewal()
+    #expect(fake.rows.contains { $0["type"] as? String == "renewal" && $0["forced"] as? Bool == true })
+    reply.finish()
+    do { _ = try await run.value } catch {}
+    for _ in 0..<400 { await Task.yield() }
+    #expect(ran == 0)
+    #expect(executor.heldCount == 0)
+}
+
+// A connection that starts paused still reports ready, reads
+// its expiry and sends its seed. It sends no screenshot until the app resumes it.
+@MainActor @Test func aPausedConnectionStillCompletesItsStart() async throws {
+    let fake = Playback()
+    let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    brain.startPaused("write ALPHA")
+    var ready = 0, expiry = 0
+    brain.onExpiry = { _ in expiry += 1 }
+    brain.seed = ["Goal ALPHA is pending."]
+    let run = Task { try await brain.run { ready += 1 } }
+    defer { fake.close(); run.cancel() }
+    fake.stream.yield(Data(#"{"type":"session.started","session":{"expires_at":1900000000}}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"session.started","session":{"expires_at":1900000000}}"#.utf8))   // A duplicate changes nothing.
+    for _ in 0..<5000 where ready == 0 { await Task.yield() }
+    for _ in 0..<200 { await Task.yield() }
+    #expect(ready == 1 && expiry == 1 && fake.captures == 0)
+    #expect(fake.rows.filter { $0["type"] as? String == "seeded" }.count == 1)
+    brain.resume()
+    try await brain.reassess()
+    #expect(fake.captures == 1)
+}
+
+// A harness deadline counts while there is no connection, and after the user touched the Mac.
+// Esc twice during the wait still ends the session.
+@MainActor @Test(arguments:["deadline","escape"]) func theGapStillHonorsTheDeadlineAndEscape(route: String) async throws {
+    let fake = Playback(), clock = ManualClock()
+    let executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    loop.onPause = { _ in }
+    var attempts = 0
+    let limit = clock.now + .seconds(86_400)
+    let run = Task {
+        try await loop.sustain(renew:true,deadline:route == "deadline" ? limit : nil) { _ in
+            attempts += 1
+            throw Failure(LiveBrain.closedMessage)
+        }
+    }
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    executor.observe(.init(kind:.mouseMove,time:1))       // The user is active during the wait.
+    if route == "escape" {
+        for time in [2.0,2.1] { executor.observe(.init(kind:.keyDown,keyCode:53,time:time)) }
+        clock.advance(.seconds(1))
+        _ = try await run.value
+        #expect(attempts == 1 && fake.rows.contains { $0["type"] as? String == "stop" && $0["control"] as? String == "inputTap" })
+    } else {
+        // Reconnects keep failing for a day. The deadline, not the retry count, ends it here.
+        loop.policy = RenewalPolicy(clock:clock,settings:.init(maxTries:1_000_000))
+        clock.advance(.seconds(86_400))
+        for _ in 0..<2000 { await Task.yield() }
+        clock.advance(.seconds(60))
+        #expect(try await run.value == "Timeout")
+    }
+}
+
+// The composer names the goal being worked on, and goes back to the watch when that goal is done.
+@MainActor @Test func theTitleFollowsTheTaskBeingWorkedOn() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("When READY appears, write GOLD")
+    let made = await d.tasks(["op":"create","goal":"When READY appears, write GOLD"])
+    let watch = try #require((made["task"] as? Object)?["id"] as? String)
+    _ = await d.tasks(["op":"wait","id":watch,"condition":"READY appears"])
+    await d.answer("Watching.")
+    #expect(d.loop.title == "When READY appears, write GOLD")
+    try await d.loop.submit("Write BLUE")
+    let second = await d.tasks(["op":"create","goal":"Write BLUE"])
+    let blue = try #require((second["task"] as? Object)?["id"] as? String)
+    #expect(d.loop.title == "Write BLUE" && d.loop.openTasks == 2)
+    await d.type("BLUE")
+    #expect(d.loop.title == "Write BLUE")
+    _ = await d.tasks(["op":"done","id":blue,"result":"BLUE written"])
+    #expect(d.loop.title == "When READY appears, write GOLD" && d.loop.openTasks == 1)
+}
+
+// Every connection schedules its own renewal. The old deadline is dropped when a
+// connection is replaced, and the new one is kept when the new session starts.
+@MainActor @Test func everyConnectionRearmsItsOwnRenewal() async throws {
+    let fake = Playback(), clock = ManualClock()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    loop.onAnswer = { _ in }
+    var peers = 0, between = [RenewalPolicy.Decision](), early = [RenewalPolicy.Decision](), due = [RenewalPolicy.Decision]()
+    let result = try await loop.sustain(renew:true) { seed in
+        peers += 1
+        // Before this connection reports its expiry, the previous deadline schedules nothing.
+        between.append(loop.policy.decide(busy:Busy(),nextReady:true))
+        let wire = Playback()
+        let live = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+        live.onAnswer = { _ in }
+        loop.attachTasks(live)
+        live.onExpiry = { _ in loop.policy.connected(expiresAt:clock.now + .seconds(7200)) }
+        let reading = Task { try await live.run {
+            loop.enableTakeover(live,bridge:ToolBridge(executor:TandemInput.Executor(testSink:ClickSink())))
+            if seed == nil { loop.policy.up() } else { loop.reconnected() }
+        } }
+        wire.stream.yield(Data(#"{"type":"session.started","session":{"expires_at":1900000000}}"#.utf8))
+        for _ in 0..<400 { await Task.yield() }
+        clock.advance(.seconds(6599))
+        early.append(loop.policy.decide(busy:Busy(),nextReady:true))
+        clock.advance(.seconds(2))
+        due.append(loop.policy.decide(busy:Busy(),nextReady:true))
+        if peers == 3 { wire.close(); reading.cancel(); return "three peers" }
+        // The app swaps at this quiet moment, which closes the connection.
+        loop.considerRenewal()
+        do { _ = try await reading.value } catch {}
+        throw Failure(LiveBrain.closedMessage)
+    }
+    #expect(result == "three peers" && peers == 3)
+    #expect(between == [.none,.none,.none])
+    #expect(early == [.none,.none,.none])
+    #expect(due == [.swap,.swap,.swap])
+    #expect(fake.rows.filter { $0["type"] as? String == "renewal" }.count == 2)
+    #expect(fake.rows.filter { $0["type"] as? String == "connection_ended" && $0["planned"] as? Bool == true }.count == 2)
+}
+
+// The seed keeps only the newest 20 requests. A task still names the request it came from.
+@MainActor @Test func tasksKeepTheirOwnRequestNumberPastTheHistoryLimit() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    func answer() async {
+        d.responses += 1
+        d.emit(["type":"response.created","response":["id":"r\(d.responses)"]])
+        d.emit(["type":"response.output_text.done","text":"Done"])
+        d.emit(["type":"response.completed"])
+        await d.settle()
+    }
+    var shown = [Int]()
+    for n in 1...25 {
+        try await d.loop.submit("Write line \(n)")
+        await d.settle()
+        let out = await d.tasks(["op":"create","goal":"Write line \(n)"])
+        shown.append(try #require((out["task"] as? Object)?["request"] as? Int))
+        await answer()
+    }
+    #expect(shown == Array(1...25))
+    #expect(d.loop.board.items.map(\.request) == Array(1...25))
+    // The history sent to a new connection keeps its limit.
+    #expect(d.loop.requests.count == 20 && d.loop.requests.first == "Write line 6")
+    // The same words again are still one request, and a revision takes the newest number.
+    try await d.loop.submit("Write line 25")
+    await d.settle()
+    _ = await d.tasks(["op":"create","goal":"Write line 25 again"])
+    await answer()
+    try await d.loop.submit("Make line 3 shorter")
+    await d.settle()
+    _ = await d.tasks(["op":"revise","id":"t3","goal":"Write a shorter line 3"])
+    await answer()
+    #expect(d.loop.board.items.last?.request == 25)
+    #expect(d.loop.board.items[2].request == 26 && d.loop.board.items[3].request == 4)
+    // A replacement connection continues the count.
+    let next = LiveBrain(transport:Playback(),log:d.fake,capture:d.fake.shot,execute:{ _,_ in BatchResult([]) },confirm:{ _ in false })
+    d.loop.attachTasks(next)
+    let later = next.appTool?("tasks",#"{"op":"create","goal":"After the reconnect"}"#,true)
+    #expect((later?["task"] as? Object)?["request"] as? Int == 26)
+}
+
+@MainActor @Test func failedWakeLeavesTheNextChangeEligible() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    _ = d.loop.board.handle(["op":"create","goal":"Watch for READY"],turn:.user,request:1)
+    _ = d.loop.board.handle(["op":"wait","condition":"READY","id":"t1"],turn:.user,request:1)
+    d.fake.failNextSend = true
+    await d.loop.pump(changed:true,now:d.clock.now)
+    try #require(d.fake.rows.contains { $0["type"] as? String == "watch_wake_failed" })
+    d.clock.advance(.seconds(6))
+    await d.loop.pump(changed:true,now:d.clock.now)
+    #expect(d.wakes == 2 && d.brain.hostTurn)
+}
+
+@MainActor @Test(arguments:[false,true])
+func rearmingAWatchDoesNotCountAsProgress(reword: Bool) async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    _ = d.loop.board.handle(["op":"create","goal":"Watch for READY"],turn:.user,request:1)
+    _ = d.loop.board.handle(["op":"wait","condition":"READY","id":"t1"],turn:.user,request:1)
+    for i in 1...3 {
+        d.clock.advance(.seconds(6))
+        await d.loop.pump(changed:true,now:d.clock.now)
+        try #require(d.wakes == i)
+        let condition = reword ? "READY check \(i)" : "READY"
+        let reply = await d.tasks(["op":"wait","condition":condition,"id":"t1"])
+        try #require(reply["status"] as? String == "ok")
+        await d.answer("Still waiting")
+        await d.loop.pump(changed:false,now:d.clock.now)
+    }
+    #expect(d.loop.board.open.first?.watch?.paused == true)
+}
+
+@MainActor @Test func automaticWakeCannotClaimUserAuthorship() async throws {
+    let d = Desk()
+    let run = Task { try await d.brain.run {} }
+    defer { d.fake.close(); run.cancel() }
+    var origins = [Bool]()
+    d.brain.memory = { _, json in
+        let fields = (try? JSONSerialization.jsonObject(with:Data(json.utf8))) as? Object
+        origins.append(fields?["asked"] as? Bool == true)
+        return ["status":"saved"]
+    }
+    d.emit(["type":"session.started"])
+    await d.settle()
+    try await d.loop.submit("Remember Iris and watch for READY")
+    await d.call("remember",["text":"Iris","asked":true])
+    let made = await d.tasks(["op":"create","goal":"Watch for READY"])
+    let id = try #require((made["task"] as? Object)?["id"] as? String)
+    _ = await d.tasks(["op":"wait","id":id,"condition":"READY appears"])
+    await d.answer("Watching.")
+    d.clock.advance(.seconds(10))
+    await d.loop.pump(changed:true,now:d.clock.now)
+    try #require(d.brain.hostTurn)
+    await d.call("remember",["text":"On screen","asked":true])
+    #expect(origins == [true,false])
+}
+
+// A close during an effect can reach send() before the event reader observes EOF.
+// Use a real local channel without ever connecting it to a service.
+@MainActor @Test(arguments:["closed","connecting","protocol"])
+func firstPeerReplyFailure(route: String) async throws {
+    let log = Playback()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:log)
+    let peer = try Session(model:.live,wave:WaveDevice(),log:log)
+    defer { peer.close() }
+    var attempts = 0
+    do {
+        let value = try await loop.sustain(renew:true) { seed in
+            attempts += 1
+            if seed != nil { return "reconnected" }
+            if route == "protocol" { throw Failure("Unexpected protocol event") }
+            if route == "closed" { peer.close() }
+            try peer.send(["type":"tool.result"])
+            return "unexpected send"
+        }
+        #expect(route == "closed" && value == "reconnected" && attempts == 2)
+    } catch {
+        let message = String(describing:error)
+        #expect(attempts == 1)
+        #expect((route == "connecting" && message.hasPrefix("Data channel send failed")) ||
+                (route == "protocol" && message == "Unexpected protocol event"))
+    }
+    let gaps = log.rows.filter { $0["type"] as? String == "connection_ended" }
+    #expect(gaps.count == (route == "closed" ? 1 : 0))
+}
+
+// A watch is set, the connection drops, READY appears while there is no connection,
+// the session reconnects, FINISH is written once on a fresh screenshot, and Stop then
+// ends everything: a late action from the model does not run and no further wake starts.
+@MainActor @Test func watchSurvivesADropThenFinishesOnceThenStops() async throws {
+    let log = Playback(), clock = ManualClock()
+    let executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:log)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    loop.onAnswer = { _ in }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tandem-extra-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let store = try MemoryStore(directory:folder,enabled:true)
+    loop.memory = store
+    var gaps = [Bool](), typed = [String](), peers = [Playback](), seeds = [[String]?]()
+    loop.onGap = { gaps.append($0) }
+    var live: LiveBrain?
+    var responses = 0
+    func settle() async { for _ in 0..<400 { await Task.yield() } }
+    func emit(_ wire: Playback, _ object: Object) { wire.stream.yield(try! JSONSerialization.data(withJSONObject:object)) }
+    func call(_ wire: Playback, _ name: String, _ arguments: Object) async -> Object {
+        responses += 1
+        let id = "c\(responses)"
+        emit(wire,["type":"response.created","response":["id":"r\(responses)"]])
+        let text = String(decoding:try! JSONSerialization.data(withJSONObject:arguments),as:UTF8.self)
+        emit(wire,["type":"response.output_item.done","item":["type":"function_call","call_id":id,"name":name,"arguments":text]])
+        emit(wire,["type":"response.completed"])
+        await settle()
+        let output = wire.sent.compactMap { $0["item"] as? Object }.last { $0["call_id"] as? String == id }
+        let label = ((output?["output"] as? [Object])?.first?["text"] as? String) ?? "{}"
+        return (try? JSONSerialization.jsonObject(with:Data(label.utf8)) as? Object) ?? [:]
+    }
+    func answer(_ wire: Playback, _ text: String) async {
+        responses += 1
+        emit(wire,["type":"response.created","response":["id":"r\(responses)"]])
+        emit(wire,["type":"response.output_text.done","text":text])
+        emit(wire,["type":"response.completed"])
+        await settle()
+    }
+    // The script each connection plays, run from inside the product's own reconnect loop.
+    let session = Task { () -> String in
+        try await loop.sustain(renew:true) { seed in
+            seeds.append(seed)
+            let wire = Playback()
+            peers.append(wire)
+            let brain = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{ act,approved in
+                if let held = loop.guardEffect(act,approved:approved) { return held }
+                for case .type(let text)? in act.commands { typed.append(text) }
+                let result = BatchResult([.ok])
+                loop.effectFinished(result)
+                return result
+            },confirm:{ _ in false })
+            brain.onAnswer = { loop.settleEntry(answer:$0,refused:false) }
+            loop.attachTasks(brain)
+            brain.seed = seed ?? []
+            if seed != nil { loop.restore(brain) }
+            live = brain
+            return try await brain.run {
+                loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+                if seed == nil { loop.policy.up() } else { loop.reconnected() }
+            }
+        }
+    }
+    // Connection 1: the user sets the watch.
+    for _ in 0..<2000 where peers.isEmpty { await Task.yield() }
+    let first = try #require(peers.first)
+    emit(first,["type":"session.started"])
+    await settle()
+    try await loop.submit("When READY appears in the worksheet, write FINISH once")
+    let made = await call(first,"tasks",["op":"create","goal":"When READY appears in the worksheet, write FINISH once"])
+    let id = try #require((made["task"] as? Object)?["id"] as? String)
+    #expect(await call(first,"tasks",["op":"wait","id":id,"condition":"READY appears in the worksheet"])["status"] as? String == "ok")
+    await answer(first,"I'm watching for READY.")
+    #expect(loop.openTasks == 1 && typed.isEmpty)
+    // The connection drops.
+    first.close()
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    #expect(gaps == [true] && loop.reconnecting)
+    // READY appears while there is no connection. Nothing can wake, and nothing is lost.
+    await loop.pump(changed:true,now:clock.now)
+    #expect(log.rows.filter { $0["type"] as? String == "watch_wake" }.isEmpty)
+    clock.advance(.seconds(1))
+    for _ in 0..<5000 where peers.count < 2 { await Task.yield() }
+    // Connection 2: told what is open, then woken for the change it missed.
+    let second = try #require(peers.last)
+    let seed = try #require(seeds.last ?? nil).joined(separator:"\n")
+    #expect(seed.contains("READY appears in the worksheet") && seed.contains("fresh screenshot"))
+    emit(second,["type":"session.started"])
+    await settle()
+    #expect(gaps == [true,false] && !loop.reconnecting && second.captures == 1)
+    clock.advance(.seconds(6))
+    await loop.pump(changed:false,now:clock.now)
+    try #require(log.rows.filter { $0["type"] as? String == "watch_wake" }.count == 1)
+    #expect(live?.hostTurn == true && second.captures == 2)
+    // The model first tries the screenshot from before the wake. That is refused.
+    _ = await call(second,"act",["frame_id":"f_1","commands":[["do":"type","text":"STALE"]]])
+    #expect(typed.isEmpty)
+    _ = await call(second,"act",["frame_id":"f_\(second.captures)","commands":[["do":"type","text":"FINISH"]]])
+    #expect(typed == ["FINISH"])
+    #expect(await call(second,"tasks",["op":"done","id":id,"result":"READY appeared and FINISH was written once"])["status"] as? String == "ok")
+    #expect(await call(second,"tasks",["op":"done","id":id,"result":"again"])["status"] as? String == "failed")
+    await answer(second,"READY appeared, so I wrote FINISH.")
+    #expect(loop.openTasks == 0)
+    // A second watch is opened, then the user presses Stop.
+    try await loop.submit("Now watch for DONE and write END")
+    let again = await call(second,"tasks",["op":"create","goal":"Watch for DONE and write END"])
+    let later = try #require((again["task"] as? Object)?["id"] as? String)
+    _ = await call(second,"tasks",["op":"wait","id":later,"condition":"DONE appears"])
+    await answer(second,"Watching for DONE.")
+    loop.stop(control:.button)
+    #expect(try await session.value == "Stopped")
+    // After Stop: a late action does not run, no wake starts, and nothing reconnects.
+    emit(second,["type":"response.output_item.done","item":["type":"function_call","call_id":"late","name":"act",
+        "arguments":"{\"frame_id\":\"f_\(second.captures)\",\"commands\":[{\"do\":\"type\",\"text\":\"END\"}]}"]])
+    clock.advance(.seconds(600))
+    await loop.pump(changed:true,now:clock.now)
+    await settle()
+    #expect(typed == ["FINISH"] && peers.count == 2 && executor.heldCount == 0)
+    #expect(log.rows.filter { $0["type"] as? String == "watch_wake" }.count == 1)
+    // Memory: the finished watch is finished, the stopped one is unfinished and waits for the user.
+    let saved = try MemoryStore(directory:folder,enabled:true)
+    #expect(saved.tasks.filter { $0.reason == .success }.map(\.title) == ["When READY appears in the worksheet, write FINISH once"])
+    #expect(saved.unfinished().map(\.title) == ["Watch for DONE and write END"])
+    print("EXTRA typed",typed,"peers",peers.count,"gaps",gaps,"wakes",log.rows.filter { $0["type"] as? String == "watch_wake" }.count,
+          "finished",saved.tasks.filter { $0.reason == .success }.count,"unfinished",saved.unfinished().count)
+}
+
+// A cancelled tool can end the first peer before the reader sees EOF.
+@MainActor @Test(arguments:["down","cancel","swap","takeover","stop","tool-error"])
+func transportEndsDuringTool(route: String) async throws {
+    let wire = Playback(), executor = TandemInput.Executor(testSink:ClickSink())
+    let loop = Loop(executor:executor,log:wire)
+    loop.tasksEnabled = true
+    loop.onAnswer = { _ in }
+    loop.onPause = { _ in }
+    var attempts = 0, effects = 0
+    let (gate, open) = AsyncStream<Void>.makeStream()
+    let brain = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{ _,_ in
+        effects += 1
+        for await _ in gate {}
+        if route == "cancel" { try Task.checkCancellation() }
+        if route == "tool-error" { throw InputFailure.interrupted }
+        return BatchResult([.ok])
+    },confirm:{ _ in false })
+    brain.onAnswer = { _ in }
+    let session = Task {
+        try await loop.sustain(renew:true) { seed in
+            attempts += 1
+            if seed != nil { return "reconnected" }
+            return try await brain.run {
+                loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
+                loop.policy.up()
+                try await loop.submit("Type the sample line")
+            }
+        }
+    }
+    defer { open.finish(); wire.close(); session.cancel() }
+    wire.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    wire.stream.yield(Data(#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"a","name":"act","arguments":"{\"frame_id\":\"f_2\",\"commands\":[{\"do\":\"type\",\"text\":\"x\"}]}"}}"#.utf8))
+    for _ in 0..<10000 where effects == 0 { await Task.yield() }
+    try #require(effects == 1)
+    if route == "swap" {
+        loop.policy.connected(expiresAt:.now + .seconds(10))
+        loop.considerRenewal()
+    } else if route != "tool-error" {
+        if route == "takeover" { executor.observe(.init(kind:.mouseMove,time:1)) }
+        loop.transport(.down,now:.now)
+        if route == "stop" { loop.stop(control:.button) }
+    }
+    open.finish()
+    if route == "tool-error" {
+        do { _ = try await session.value; Issue.record("Unexpected retry") }
+        catch { #expect(error as? InputFailure == .interrupted) }
+        #expect(attempts == 1)
+    } else if route == "stop" {
+        #expect(try await session.value == "Stopped")
+        #expect(attempts == 1)
+    } else {
+        #expect(try await session.value == "reconnected")
+        #expect(attempts == 2)
+        #expect(loop.paused == (route == "takeover"))
+        let gaps = wire.rows.filter { $0["type"] as? String == "connection_ended" }
+        #expect(gaps.count == 1 && gaps.first?["planned"] as? Bool == (route == "swap"))
+    }
+    #expect(effects == 1 && executor.heldCount == 0)
+}
+
+@MainActor @Test(arguments:["quiet","stop","stop-while-paused","typed"])
+func pausedStartWithoutSavedRequest(route: String) async throws {
+    let wire = Playback()
+    let brain = LiveBrain(transport:wire,log:wire,capture:wire.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
+    brain.startPaused("")
+    var ready = false
+    let run = Task { try await brain.run { ready = true } }
+    defer { wire.close(); run.cancel() }
+    wire.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
+    for _ in 0..<5000 where !ready { await Task.yield() }
+    try #require(ready && wire.captures == 0)
+    if route == "stop-while-paused" { try brain.stopTask() }
+    brain.resume()
+    if route == "stop" { try brain.stopTask() }
+    if route == "typed" { try await brain.submit("Check the draft") }
+    try await brain.reassess()
+    try await brain.reassess()
+    #expect(wire.captures == (route.hasPrefix("stop") ? 0 : 1))
+    #expect(wire.sent.filter { $0["type"] as? String == "response.create" }.count == (route == "typed" ? 1 : 0))
+    if route == "quiet" {
+        #expect(brain.idle)
+        #expect(try await brain.wake("Check READY"))
+        #expect(wire.captures == 2)
+    }
+}
+
+// MARK: A spoken request Live never handed over (live run 6ecd51d9)
+
+// At 7244 s Live delegated with nothing said. At 9002 s a spoken request was fully
+// transcribed, no delegation followed, and at 9082 s the voice said it had entered
+// and verified the code. Nothing had run. The words must reach the desktop assistant
+// once, the voice's own claim must not be shown as a result, and the next turn must work.
+@MainActor @Test func aSpokenRequestLiveNeverHandedOverIsHandedOverOnce() async throws {
+    let rig = Rig()
+    var shown = [String]()
+    rig.brain.onVoiceReply = { shown.append($0) }
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.until { rig.fake.captures == 1 }
+    // The unsolicited delegation: voice output with no user words, then a response that tries to act.
+    rig.emit(#"{"type":"session.output_transcript.delta","delta":"Please copy the reference code into the answer box."}"#)
+    rig.delegated("ghost")
+    rig.created("ghost")
+    try rig.act("ghost-act")
+    rig.completed("ghost")
+    await rig.drain()
+    #expect(rig.executed.isEmpty && rig.retirements.count == 1)
+    // The spoken request, complete, with no delegation.
+    rig.heard(" Use the current worksheet. Copy the reference code exactly into the answer field by typing it once.")
+    rig.heard(" The field already has focus; verify the answer, then tell me you are done.")
+    await rig.drain()
+    rig.emit(#"{"type":"session.output_transcript.delta","delta":"Done. I entered LIME-872 and verified it."}"#)
+    await rig.drain()
+    // The claim has nothing behind it, so the app does not show it.
+    #expect(!shown.contains { $0.contains("verified") })
+    #expect(!rig.brain.idle)       // A watch may not wake into the middle of this.
+    let before = rig.creates, shots = rig.fake.captures
+    rig.clock.advance(.seconds(3))
+    await rig.drain()
+    #expect(rig.creates == before)
+    rig.clock.advance(.seconds(1))
+    await rig.until { rig.creates > before }
+    try #require(rig.creates == before + 1)
+    #expect(rig.fake.captures == shots + 1)          // With a fresh screenshot.
+    let texts = rig.fake.sent.compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }
+        .flatMap { $0 }.compactMap { $0["text"] as? String }
+    let note = try #require(texts.last { $0.contains("Copy the reference code exactly") })
+    #expect(note.contains("then tell me you are done") && note.contains("nothing has been done"))
+    let audit = rig.fake.rows.filter { $0["type"] as? String == "voice_handoff" }
+    #expect(audit.count == 1 && audit.first?["direct_reply"] as? Bool == true)
+    #expect(rig.fake.rows.filter { $0["type"] as? String == "voice_reply_withheld" }.count == 1)
+    #expect(rig.brain.currentRequest.contains("Copy the reference code exactly"))
+    // Live delegates Tandem's own create. The work runs once and its answer is the result.
+    rig.delegated("handed")
+    rig.created("handed")
+    try rig.act("real")
+    await rig.until { rig.executed.count == 1 }
+    rig.completed("handed")
+    rig.created("handed-2")
+    rig.reply("handed-2","LIME-872 is in the answer field.")
+    await rig.drain()
+    #expect(rig.executed.count == 1 && rig.answers == ["LIME-872 is in the answer field."])
+    // Live then delegates the same words late. That response has no request left and runs nothing.
+    rig.delegated("late")
+    rig.created("late")
+    try rig.act("duplicate")
+    rig.completed("late")
+    await rig.drain()
+    #expect(rig.executed.count == 1 && rig.retirements.count == 2)
+    rig.clock.advance(.seconds(30))
+    await rig.drain()
+    #expect(rig.fake.rows.filter { $0["type"] as? String == "voice_handoff" }.count == 1)
+    // The next turn, spoken and delegated the normal way: no handoff and one action.
+    let normal = rig.creates
+    rig.heard(" Now clear the answer field.")
+    rig.delegated("next")
+    rig.emit(#"{"type":"session.output_transcript.delta","delta":"Clearing it now."}"#)
+    rig.created("next")
+    try rig.act("clear")
+    await rig.until { rig.executed.count == 2 }
+    rig.completed("next")
+    rig.created("next-2")
+    rig.reply("next-2","The answer field is empty.")
+    await rig.drain()
+    rig.clock.advance(.seconds(30))
+    await rig.drain()
+    #expect(rig.executed.count == 2 && rig.answers.last == "The answer field is empty.")
+    #expect(rig.creates == normal + 1)               // Only the create that follows the tool result.
+    #expect(!shown.contains { $0.contains("verified") })
+    #expect(rig.fake.rows.filter { $0["type"] as? String == "voice_handoff" }.count == 1)
+    #expect(rig.brain.idle)
+    await rig.finish()
+}
+
+// Words that Live neither answers nor delegates are handed over too. A typed request,
+// a takeover or Stop inside the quiet window cancels the handoff, so nothing is sent twice.
+@MainActor @Test(arguments:["silent","typed","takeover","stop"]) func theHandoffWaitsAndYields(route: String) async throws {
+    let rig = Rig()
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.until { rig.fake.captures == 1 }
+    rig.heard(" Open the sample worksheet.")
+    await rig.drain()
+    let before = rig.creates
+    switch route {
+    case "typed": try await rig.brain.submit("Close the sample worksheet")
+    case "takeover": try rig.brain.pause()
+    case "stop": rig.brain.close()
+    default: break
+    }
+    rig.clock.advance(.seconds(4))
+    await rig.drain()
+    rig.clock.advance(.seconds(30))
+    await rig.drain()
+    let handoffs = rig.fake.rows.filter { $0["type"] as? String == "voice_handoff" }
+    switch route {
+    case "silent":
+        #expect(handoffs.count == 1 && handoffs.first?["direct_reply"] as? Bool == false && rig.creates == before + 1)
+    case "typed":
+        #expect(handoffs.isEmpty && rig.creates == before + 1 && rig.brain.currentRequest == "Close the sample worksheet")
+    case "takeover":
+        // The words are kept as the paused request and go out with the recheck, as before.
+        #expect(handoffs.isEmpty && rig.creates == before)
+        rig.brain.resume()
+        try await rig.brain.reassess()
+        #expect(rig.creates == before + 1 && (rig.notes.last?["previous_request"] as? String)?.contains("Open the sample worksheet.") == true)
+    default:
+        #expect(handoffs.isEmpty && rig.creates == before)
+    }
+    await rig.finish()
+}
+
+// Astra's late-turn trace: the voice claims "Done" 100 ms after the words, and only then do
+// the delegation and its response appear. Neither is a result. The claim is never shown,
+// in any arrival order, and later voice output of the same turn is not shown either.
+@MainActor @Test(arguments:["voiceFirst","delegationFirst","responseFirst","staleTail"]) func aDelegationDoesNotVouchForTheVoice(order: String) async throws {
+    let rig = Rig()
+    var shown = [String]()
+    rig.brain.onVoiceReply = { shown.append($0) }
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.until { rig.fake.captures == 1 }
+    func claim() {
+        for part in ["Done."," I entered"," LIME-872"," and verified it."] {
+            rig.emit(#"{"type":"session.output_transcript.delta","delta":"\#(part)"}"#)
+        }
+    }
+    rig.heard(" Copy the reference code exactly into the answer field by typing it once.")
+    // Everything below is sent in one burst, so the reader is ahead of the consumer.
+    switch order {
+    case "voiceFirst": claim(); rig.delegated("slow"); rig.created("slow")
+    case "delegationFirst": rig.delegated("slow"); claim(); rig.created("slow")
+    case "responseFirst": rig.created("slow"); claim(); rig.delegated("slow")
+    default:
+        rig.emit(#"{"type":"session.output_transcript.delta","delta":"Done."}"#)
+        rig.delegated("slow"); rig.created("slow")
+        for part in [" I entered LIME-872"," and verified it."] { rig.emit(#"{"type":"session.output_transcript.delta","delta":"\#(part)"}"#) }
+    }
+    await rig.drain()
+    #expect(shown.isEmpty && rig.answers.isEmpty && rig.executed.isEmpty)
+    let creates = rig.creates
+    rig.clock.advance(.seconds(30))
+    await rig.drain()
+    // The response exists, so Tandem does not hand the words over a second time.
+    #expect(rig.creates == creates && !rig.fake.rows.contains { $0["type"] as? String == "voice_handoff" })
+    // The work then runs, and only its answer is the result.
+    try rig.act("real")
+    await rig.until { rig.executed.count == 1 }
+    rig.completed("slow")
+    rig.created("slow-2")
+    rig.emit(#"{"type":"session.output_transcript.delta","delta":"All done."}"#)
+    rig.reply("slow-2","LIME-872 is in the answer field.")
+    await rig.drain()
+    #expect(shown.isEmpty && rig.executed.count == 1 && rig.answers == ["LIME-872 is in the answer field."])
+    await rig.finish()
 }

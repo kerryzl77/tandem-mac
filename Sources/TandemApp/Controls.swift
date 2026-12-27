@@ -31,7 +31,8 @@ enum Phase: String, CaseIterable {
 }
 
 struct SessionState {
-    enum Event { case open, ready, request, action, confirm, yes, no, pause, resume, stop, fail }
+    enum Event { case open, ready, request, action, confirm, yes, no, deny, pause, resume, stop, fail
+               case note }   // Shows a message. Changes nothing else.
     private(set) var phase = Phase.idle
     private(set) var paused = false
     private(set) var active = false
@@ -43,6 +44,8 @@ struct SessionState {
         case .action where active: phase = .acting
         case .confirm where active: phase = .waiting
         case .yes where active && phase == .waiting: phase = .acting
+        // A declined action ends the review. The session and request go on.
+        case .deny where active && phase == .waiting: phase = .thinking
         case .pause where active: active = false; paused = true; phase = .waiting
         case .resume where paused: active = true; paused = false; phase = .listening
         case .no, .stop: self = SessionState()

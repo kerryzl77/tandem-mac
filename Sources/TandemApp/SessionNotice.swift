@@ -14,11 +14,11 @@ enum SessionNotice {
     // Only locally generated stop labels enter this switch.
     static func stop(_ reason: String) -> String {
         switch reason {
-        case "Stopped": return "Stopped. Click the bubble to start again."
+        case "Stopped": return "Stopped. Type a request, or press the mic to talk."
         case "Esc pressed twice", "Stopped by double Escape":
-            return "Stopped by double Escape. Click the bubble to start again."
+            return "Stopped by double Escape. Type a request, or press the mic to talk."
         case PanelKeys.periodStop, "Command-Shift-period":
-            return "Stopped by ⌘⇧. Click the bubble to start again."
+            return "Stopped by ⌘⇧. Type a request, or press the mic to talk."
         case "REFUSED", "Declined. Nothing approved.":
             return "Nothing was approved. Start again if you want to retry."
         case "Idle session ended", "Paused session ended after five minutes":
@@ -48,6 +48,8 @@ enum SessionNotice {
                 return "Screen Recording is off. Allow it in Welcome and reopen Tandem."
             case .microphonePermission:
                 return "The microphone is off. Allow Microphone in Welcome or turn Voice off."
+            case .microphoneMissing:
+                return "No microphone is connected. Connect one and try again, or type a request."
             case .oversized:
                 return "The screen image is too large to send. Reduce the display resolution and try again."
             case .noFreshFrame:
@@ -60,6 +62,7 @@ enum SessionNotice {
             case .credential: return key
             case .limited: return "OpenAI is limiting requests. Check your usage and try again later."
             case .toolLimit: return limit
+            case .requestTooLong: return "That request is too long to send in one piece. Shorten it or send it in parts."
             case .speakerStart: return "Tandem couldn’t play audio. Check your sound output and try again."
             case .audioStart: return "Tandem couldn’t start session audio. Reopen Tandem and try again."
             case .unavailable: return "This session is unavailable. Start a new session and try again."

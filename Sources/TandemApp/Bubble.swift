@@ -53,6 +53,19 @@ private final class RequestField: NSTextField {
     }
 }
 
+// The composer's content view. It reports when the pointer enters or leaves.
+private final class ComposerView: NSView {
+    var hovered: (Bool) -> Void = { _ in }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeAlways,.inVisibleRect],
+                                       owner:self,userInfo:nil))
+    }
+    override func mouseEntered(with event: NSEvent) { hovered(true) }
+    override func mouseExited(with event: NSEvent) { hovered(false) }
+}
+
 private final class Orb: NSView {
     var clicked: () -> Void = {}
     var moved: () -> Void = {}
@@ -112,15 +125,18 @@ private final class Orb: NSView {
     }
     private let input = RequestField()
     private let output = NSTextView()
-    private var heading: NSTextField!
-    private var microphone: NSButton!
-    private var minimize: NSButton!
+    private var heading: NSTextField!, taskLabel: NSTextField!
+    private var scroll: NSScrollView!
+    private var microphone: NSButton!, speak: NSButton!
+    private var closeButton: NSButton!
+    // True after "×" hides the composer. Only a deliberate open or an approval shows it again.
     private(set) var minimized = false
     var editing: Bool { panel.isKeyWindow }
     private var phase = Phase.idle
+    private var active = false, confirming = false
     private var showingPrompt = false
     var toggleMic: () -> Void = {}
-    private var stop: NSButton!, yes: NSButton!, no: NSButton!, submit: NSButton!
+    private var stop: NSButton!, yes: NSButton!, no: NSButton!, setup: NSButton!
     var controlMenu: NSMenu? {
         get { orb.menu }
         set { orb.menu = newValue }
@@ -131,6 +147,10 @@ private final class Orb: NSView {
     var answer: (Bool) -> Void = { _ in }
     var send: (String) -> Void = { _ in }
     var accepts: () -> Bool = { true }
+    /// Called by "×" after the composer hides. The Controller ends the session here.
+    var close: () -> Void = {}
+    /// Called by the idle mic button to start a voice session.
+    var startVoice: () -> Void = {}
 
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
@@ -146,18 +166,28 @@ private final class Orb: NSView {
                 ball.setFrameOrigin(point)
             }
         }
-        let v = panel.contentView!
+        let v = ComposerView()
+        panel.contentView = v
+        v.hovered = { [weak self] inside in self?.hover(inside) }
         v.fill(.white,radius:18)
-        heading = v.label("Idle",14,154,112,14,.semibold)
-        microphone = v.button("Mute",self,#selector(micClicked),128,145,116)
+        heading = v.label("Idle",14,154,140,14,.semibold)
+        microphone = v.button("Mute",self,#selector(micClicked),160,145,116)
         microphone.imagePosition = .imageLeading
         microphone.imageScaling = .scaleProportionallyDown
-        minimize = v.button("×",self,#selector(hidePanel),320,145,38)
-        minimize.toolTip = "Minimize Tandem"
-        minimize.setAccessibilityLabel(minimize.toolTip)
-        stop = v.button("Stop",self,#selector(halt),246,145,72)
+        // The square Stop. Its title stays "Stop" for code and the screen reader; only the symbol is drawn.
+        stop = v.button("Stop",self,#selector(halt),278,145,38)
+        stop.image = NSImage(systemSymbolName:"stop.fill",accessibilityDescription:"Stop")
+        stop.imagePosition = .imageOnly
         stop.contentTintColor = Phase.error.color
-        let scroll = v.place(NSScrollView(),13,61,337,78)
+        stop.toolTip = "Stop Tandem (⌘⇧.)"
+        stop.setAccessibilityLabel("Stop Tandem")
+        closeButton = v.button("×",self,#selector(closeClicked),320,145,38)
+        closeButton.toolTip = "Close Tandem and end the session"
+        closeButton.setAccessibilityLabel("Close and stop")
+        closeButton.isHidden = true
+        taskLabel = v.label("",14,124,336,13,.semibold)
+        taskLabel.isHidden = true
+        scroll = v.place(NSScrollView(),13,61,337,78)
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         output.isEditable = false
@@ -171,15 +201,25 @@ private final class Orb: NSView {
         scroll.documentView = output
         v.place(input,16,16,271,33)
         input.controlSize = .large
-        input.setAccessibilityLabel("Request")
+        input.setAccessibilityLabel("Talk or type")
         input.target = self
         input.action = #selector(entered)
         input.cell?.sendsActionOnEndEditing = false
-        submit = v.button("Go",self,#selector(entered),290,13,60)
-        submit.bezelColor = .tandem
+        speak = v.button("Speak",self,#selector(speakClicked),274,13,78)
+        speak.image = NSImage(systemSymbolName:"mic.fill",accessibilityDescription:nil)
+        speak.imagePosition = .imageLeading
+        speak.imageScaling = .scaleProportionallyDown
+        speak.toolTip = "Start a voice session"
+        speak.setAccessibilityLabel("Speak to Tandem")
+        setup = v.button("Setup",self,#selector(entered),274,13,78)
+        setup.bezelColor = .tandem
+        setup.setAccessibilityLabel("Open Setup")
+        setup.isHidden = true
         no = v.button("No",self,#selector(decline),211,13,64)
+        no.setAccessibilityLabel("Decline")
         yes = v.button("Yes",self,#selector(accept),277,13,73)
         yes.bezelColor = .tandem
+        yes.setAccessibilityLabel("Approve")
         render(.idle,"Ready when you are.")
     }
     func position() {
@@ -194,7 +234,7 @@ private final class Orb: NSView {
             position()
             panel.orderFrontRegardless()
             if focus { panel.acceptsText = true; panel.makeKey(); panel.makeFirstResponder(input) }
-        } else { panel.orderOut(nil) }
+        } else { panel.orderOut(nil); hover(false) }
     }
     func releaseFocus() {
         let wasKey = panel.isKeyWindow
@@ -205,20 +245,34 @@ private final class Orb: NSView {
     func showUnconfigured(setup: @escaping () -> Void) {
         render(.idle,"An API key is needed. Choose Setup to open Welcome.")
         requestSetup = setup
-        submit.title = "Setup"
-        submit.setFrameOrigin(NSPoint(x:274,y:13))
-        submit.setFrameSize(NSSize(width:78,height:38))
-        input.setFrameSize(NSSize(width:254,height:33))
+        layoutBottomRow()
         show(focus:true)
     }
 
     @objc private func micClicked() { toggleMic() }
-    @objc private func hidePanel() {
+    @objc private func speakClicked() { startVoice() }
+    // "×" hides the composer, then asks the Controller to end the session.
+    @objc private func closeClicked() {
         minimized = true
         panel.acceptsText = false
         panel.orderOut(nil)
+        hover(false)
+        close()
     }
     func reveal() { minimized = false; show() }
+    /// The pointer entered or left the composer. "×" shows only while it is inside.
+    func hover(_ inside: Bool) {
+        closeButton.isHidden = !inside
+    }
+    private func layoutBottomRow() {
+        let unconfigured = requestSetup != nil
+        setup.isHidden = !unconfigured || confirming
+        speak.isHidden = unconfigured || active || confirming
+        yes.isHidden = !confirming
+        no.isHidden = !confirming
+        let width: CGFloat = confirming ? 189 : setup.isHidden && speak.isHidden ? 334 : 254
+        input.setFrameSize(NSSize(width:width,height:33))
+    }
 
     func showQuitNotice() {
         let notice = "Updates can proceed after the session ends. Run the installer again then."
@@ -238,7 +292,8 @@ private final class Orb: NSView {
         microphone.image = NSImage(systemSymbolName:silent ? "mic.slash.fill" : "mic.fill",accessibilityDescription:nil)
         microphone.toolTip = confirming ? "Microphone off during confirmation" :
             silent ? "Unmute microphone" : "Mute microphone and keep listening to replies"
-        microphone.setAccessibilityLabel(microphone.toolTip)
+        microphone.setAccessibilityLabel(confirming ? "Microphone off during confirmation" :
+            silent ? "Unmute microphone" : "Mute microphone")
         let showMuted = phase == .listening && muted == true
         let typed = phase == .listening && muted == nil
         let title = showMuted ? "Mic muted" : typed ? "Text only" : phase.rawValue
@@ -253,31 +308,34 @@ private final class Orb: NSView {
     }
 
     // A nil message shows the live prompt. Toggling mute must preserve an answer.
+    // `title` is the current task's title. It shows only while a session is active.
     func render(_ phase: Phase, _ message: String?, confirming: Bool = false, active: Bool = false,
-                paused: Bool = false, microphoneMuted: Bool? = nil) {
+                paused: Bool = false, microphoneMuted: Bool? = nil, title: String? = nil) {
         requestSetup = nil
-        submit.title = "Go"
-        submit.setFrameOrigin(NSPoint(x:290,y:13))
-        submit.setFrameSize(NSSize(width:60,height:38))
         self.phase = phase
-        // A reveal cannot redirect an in-flight batch into our own editor.
-        input.isEnabled = phase != .acting
+        self.active = active
+        self.confirming = confirming
+        let task = active ? (title ?? "").split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ") : ""
+        taskLabel.stringValue = task
+        taskLabel.toolTip = task.isEmpty ? nil : task
+        taskLabel.setAccessibilityLabel(task.isEmpty ? nil : "Current task: " + task)
+        taskLabel.isHidden = task.isEmpty
+        scroll.frame.size.height = task.isEmpty ? 78 : 58
+        // The field stays usable during work. A click into it takes control
+        // first (Controller.handle), and a reveal during work never focuses it.
+        input.isEnabled = true
         showingPrompt = phase == .listening && message == nil
         output.string = message ?? ""
         showMicrophone(muted:microphoneMuted,confirming:confirming)
-        minimize.isHidden = !active
-        if confirming || !active { minimized = false }
+        // An approval always shows. A composer closed with "×" otherwise stays closed.
+        if confirming { minimized = false }
         if paused { heading.stringValue = "Waiting for you" }
         output.scrollToBeginningOfDocument(nil)
-        yes.isHidden = !confirming
-        no.isHidden = !confirming
-        submit.isHidden = confirming
-        input.setFrameSize(NSSize(width:confirming ? 189 : 271,height:33))
-        input.placeholderString = confirming ? "Type yes or no" : "Ask Tandem…"
+        layoutBottomRow()
+        input.placeholderString = confirming ? "Type yes or no" : active && microphoneMuted != nil ? "Talk or type" : "Type a request"
         if confirming || !active { input.stringValue = "" }
         panel.stopShortcut = active ? { [weak self] in self?.cancel(PanelKeys.periodStop) } : nil
-        stop.title = active ? "Stop" : "Close"
-        stop.contentTintColor = active ? Phase.error.color : .secondaryInk
+        stop.isHidden = !active
     }
     static func clearOrigin(for point: CGPoint, in area: CGRect) -> CGPoint {
         CGPoint(x:point.x > area.midX ? area.minX+20 : area.maxX-64,
@@ -298,6 +356,17 @@ private final class Orb: NSView {
         }
         return panel.isKeyWindow
     }
+    // Whether a pointer event lands on the text field.
+    func fieldInput(_ event: ObservedInput) -> Bool {
+        guard panel.isVisible, let x = event.x, let y = event.y else { return false }
+        let point = Displays.toAppKit(.init(x:x,y:y))
+        return input.bounds.contains(input.convert(panel.convertPoint(fromScreen:point),from:nil))
+    }
+    // Put back words that could not be delivered, unless the user has typed since.
+    func restoreDraft(_ text: String) {
+        if input.stringValue.isEmpty { input.stringValue = text }
+    }
+    var draft: String { input.stringValue }
     @objc private func halt() { cancel("Stopped") }
     @objc private func accept() { releaseFocus(); answer(true) }
     @objc private func decline() { releaseFocus(); answer(false) }
@@ -318,6 +387,7 @@ private final class Orb: NSView {
     var views: [NSView] { [orb,panel.contentView!] }
     func placeOrb(at point: CGPoint, remember: Bool = false) { ball.setFrameOrigin(point); position(); if remember { rememberPosition() } }
     func choose(_ approve: Bool) { (approve ? yes : no)?.performClick(nil) }
-    func enter(_ text: String) { input.stringValue = text; submit.performClick(nil) }
+    // Submits the way Return in the field does.
+    func enter(_ text: String) { input.stringValue = text; entered() }
     #endif
 }
