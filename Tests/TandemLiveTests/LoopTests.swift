@@ -1360,6 +1360,8 @@ func speechRechecksInterruptedWork(path: String) async throws {
         for _ in 0..<5000 where !Task.isCancelled { await Task.yield() }
         return BatchResult([.ok])
     },confirm:{ _ in false })
+    // The next delegation arrives before the two-second speech recovery deadline.
+    brain.clock = ManualClock()
     brain.onSpeechInterruption = { yields += 1; return true }
     brain.onSpeech = { if yields > 0 { thinking += 1 } }
     brain.onAnswer = { replies.append($0) }
@@ -1548,6 +1550,8 @@ func spokenFollowUpDuringLocalTask(path: String) async throws {
         completed.append(act.frame_id)
         return BatchResult([.ok])
     },confirm:{ _ in false })
+    // The next delegation arrives before the two-second speech recovery deadline.
+    brain.clock = ManualClock()
     loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
     loop.onPause = { _ in }
     try await loop.submit("Write a list")
