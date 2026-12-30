@@ -30,23 +30,23 @@ scripts/build-app.zsh release &&
 open build/Tandem.app
 ```
 
-When the build finishes, the **Welcome to Tandem** window opens.
+On first launch, the **Welcome to Tandem** window opens. If only the bubble appears, right-click it and select **Welcome & API Key…**.
 
 ### 2. Allow access
 
-Under **Mac permissions**, click **Open Settings** next to each permission you need.
+Under **Mac permissions**, Welcome shows which permissions this copy has. It checks when you open it and when you return from Settings. Click **Open Settings** next to each one you need.
 
 - **Microphone** lets you speak to Tandem. You can skip it if you prefer to type.
 - **Screen Recording** lets Tandem see your main display.
 - **Accessibility** lets Tandem click and type for you.
 
-Click **Allow** if prompted. If System Settings opens, turn on the switch next to Tandem.
+Screen Recording and Accessibility open directly in System Settings. Turn on Tandem, or use **+** to add the app you just built if it is missing. The first Microphone click can show a macOS permission prompt. After you choose Don’t Allow, the next click opens Settings. When screen capture first starts, macOS may separately ask whether Tandem can access the screen and audio directly.
 
 <p><img src="docs/setup/tandem-switch.png" width="465" alt="The Tandem switch is on in macOS Screen and System Audio Recording."></p>
 
-If prompted, reopen Tandem with `open ~/Developer/tandem-mac/build/Tandem.app` in Terminal. Check that each permission you enabled says **Allowed**.
+If prompted, reopen Tandem with `open ~/Developer/tandem-mac/build/Tandem.app` in Terminal. Each permission you enabled should say **Allowed**.
 
-<p><img src="docs/setup/permissions.png" width="526" alt="The Mac permissions section of Welcome with all three rows marked Allowed."></p>
+A rebuild can change the app’s signature. If a switch is on but Welcome still shows **Needs access** after relaunch, remove only Tandem from the affected Screen Recording or Accessibility list with **−**, add this build with **+**, then reopen it.
 
 ### 3. Add your OpenAI API key
 

@@ -11,6 +11,12 @@ binary="$app/Contents/MacOS/TandemApp"
 if LC_ALL=C grep -aqE 'TANDEM_TEST_ROOT|OPENAI_API_KEY' "$binary"; then
     print -u2 'This app includes development hooks.'; exit 1
 fi
+# Settings navigation must never also queue a desktop permission alert.
+imports=$(nm -u "$binary")
+if grep -Eq '_(CGRequest(ScreenCapture|PostEvent|ListenEvent)Access|AXIsProcessTrustedWithOptions)$' <<< "$imports"; then
+    print -u2 'Unexpected desktop permission request in TandemApp.'
+    exit 1
+fi
 codesign --verify --deep --strict "$app"
 # Verify the published artifact after the file provider has had time to run.
 sleep 3

@@ -52,7 +52,7 @@ enum SessionNotice {
             case .captureStart:
                 return "Screen capture couldn’t start. In Screen Recording, remove Tandem (−), add this copy (+) and reopen it."
             case .screenPermission:
-                return "Screen Recording is off. Allow it in Welcome and reopen Tandem."
+                return "This copy can’t access Screen Recording. Check the switch in Settings, then reopen Tandem."
             case .microphonePermission:
                 return "Microphone access is off. Type a request or allow Microphone in Welcome."
             case .microphoneMissing:

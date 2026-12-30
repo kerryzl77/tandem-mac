@@ -52,8 +52,7 @@ import TandemSession
             return
         }
         #endif
-        if Welcome.required(welcomed:defaults.bool(forKey:"welcomed"), hasKey:controller.credentials.available,
-                            permissionsReady:Permission.allCases.allSatisfy(\.allowed)) { setup() }
+        if welcome.needsSetupAtLaunch(welcomed:defaults.bool(forKey:"welcomed")) { setup() }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         setup()

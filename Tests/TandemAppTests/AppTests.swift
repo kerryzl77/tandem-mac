@@ -375,7 +375,9 @@ func refusedSaveStopsWithOriginalStatus(_ code: OSStatus) throws {
     ] {
         let input = InputAccess(trusted:trusted,canPost:post,canListen:listen)
         #expect(input == expected)
-        welcome.refresh(input:input)
+        welcome.checkDesktop = { (true,input) }
+        welcome.windowDidResignKey(Notification(name:NSWindow.didResignKeyNotification))
+        welcome.refreshForFocus()
         let monitoring = expected == .listeningPending
         let title = monitoring ? "Input Monitoring" : "Accessibility"
         #expect(input.pane == (monitoring ? "ListenEvent" : "Accessibility"))

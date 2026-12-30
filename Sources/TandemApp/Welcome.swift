@@ -15,8 +15,16 @@ enum InputAccess {
     }
 
     static var current: Self {
-        guard AXIsProcessTrusted() else { return .needsTrust }
-        return Self(trusted:true,canPost:CGPreflightPostEventAccess(),canListen:CGPreflightListenEventAccess())
+        check(canPost:CGPreflightPostEventAccess(), trusted:AXIsProcessTrusted(),
+              canListen:CGPreflightListenEventAccess())
+    }
+
+    // The first AX trust read on a fresh build can contact the macOS warning
+    // service. Check posting first, just like Executor.preflight. No active probes.
+    static func check(canPost: Bool, trusted: @autoclosure () -> Bool,
+                      canListen: @autoclosure () -> Bool) -> Self {
+        guard canPost, trusted() else { return .needsTrust }
+        return Self(trusted:true,canPost:true,canListen:canListen())
     }
 
     var title: String { self == .listeningPending ? "Input Monitoring" : "Accessibility" }
@@ -41,21 +49,13 @@ enum InputAccess {
         case .input: InputAccess.current == .ready
         }
     }
-    func request(prompt: Bool, input: InputAccess) {
-        if prompt && self == .mic && AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for:.audio) { _ in }
-            return
-        }
-        if prompt && self == .screen && !allowed { _ = CGRequestScreenCaptureAccess() }
-        if prompt && self == .input && !AXIsProcessTrusted() {
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
-        }
+    func settingsURL(input: InputAccess) -> URL {
         let pane = switch self {
         case .mic: "Microphone"
         case .screen: "ScreenCapture"
         case .input: input.pane
         }
-        NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane)!)
+        return URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane)!
     }
 }
 
@@ -128,16 +128,42 @@ enum InputAccess {
     private var testing = false
     private var operation: Task<Void,Never>?
     private var accessHint: NSTextField!
-    private var refreshTask: Task<Void,Never>?
+    var checkDesktop: () -> (screen: Bool, input: InputAccess)
+    var openSettings: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var micStatus: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for:.audio) }
+    var requestMic: (@escaping @MainActor @Sendable () -> Void) -> Void = { completed in
+        AVCaptureDevice.requestAccess(for:.audio) { _ in Task { @MainActor in completed() } }
+    }
+    private enum MicRequest { case idle, pending, finished }
+    private var micRequest = MicRequest.idle
+    // One snapshot per focus interval, shared by launch, show and becoming key.
+    private var lastCheck: (screen: Bool, input: InputAccess)?
     var onDone: () -> Void = {}
     static func required(welcomed: Bool, hasKey: Bool, permissionsReady: Bool) -> Bool {
         !welcomed || !hasKey || !permissionsReady
     }
 
-    init(credentials: AppCredentials = AppCredentials()) {
+    func needsSetupAtLaunch(welcomed: Bool) -> Bool {
+        let access = checkDesktop()
+        let ready = access.screen && access.input == .ready && micStatus() == .authorized
+        let needed = Self.required(welcomed:welcomed,hasKey:credentials.available,permissionsReady:ready)
+        if needed {
+            lastCheck = access
+            render()
+        }
+        return needed
+    }
+
+    init(credentials: AppCredentials = AppCredentials(),
+         checkDesktop: @escaping () -> (screen: Bool, input: InputAccess) = { (Permission.screen.allowed, .current) }) {
+        self.checkDesktop = checkDesktop
         self.credentials = credentials
         super.init()
         window.delegate = self
+        // Accessory panels can remain key when another app comes forward.
+        let center = NotificationCenter.default
+        center.addObserver(self,selector:#selector(activated),name:NSApplication.didBecomeActiveNotification,object:NSApp)
+        center.addObserver(self,selector:#selector(deactivated),name:NSApplication.didResignActiveNotification,object:NSApp)
         window.hidesOnDeactivate = false
         window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.isRestorable = false
@@ -184,7 +210,7 @@ enum InputAccess {
         var traversal: [NSView] = [key,testButton,saveButton,temporaryButton]
         let access = v.place(NSView(),26,93,506,213)
         access.fill(.white,radius:16)
-        access.label("Mac permissions",18,173,455,15,.semibold)
+        access.label("Mac permissions",18,173,310,15,.semibold)
         for p in Permission.allCases {
             let y = CGFloat(121 - p.rawValue*52)
             access.symbol(p.icon,x:20,y:y+4,size:24,color:.tandem)
@@ -207,48 +233,87 @@ enum InputAccess {
         for (index,view) in traversal.enumerated() { view.nextKeyView = traversal[(index+1) % traversal.count] }
         window.initialFirstResponder = key
         updateCredentialStatus()
-        refresh()
     }
 
     func show() {
-        refresh()
+        refreshForFocus()
         updateCredentialStatus()
         if !window.isVisible || !window.isOnActiveSpace { window.center() }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(key)
-        refreshTask?.cancel()
-        refreshTask = Task { [weak self] in
-            while let self, window.isVisible && !Task.isCancelled {
-                refresh()
-                try? await Task.sleep(for:.seconds(1))
-            }
-        }
     }
-    func refresh(input: InputAccess = .current) {
+
+    @objc private func activated(_ notification: Notification) {
+        if window.isVisible { refreshForFocus() }
+    }
+
+    @objc private func deactivated(_ notification: Notification) {
+        lastCheck = nil
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard window.isVisible, window.isKeyWindow else { return }
+        refreshForFocus()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        lastCheck = nil
+    }
+
+    func refreshForFocus() {
+        guard lastCheck == nil else { return }
+        lastCheck = checkDesktop()
+        render()
+    }
+
+    private func showStatus(_ permission: Permission, allowed: Bool) {
+        let row = rows[permission.rawValue]
+        row.stringValue = allowed ? "Allowed" : "Needs access"
+        row.textColor = allowed ? .init(rgb:0x00786F) : .init(rgb:0x994A00)
+    }
+
+    private func render() {
+        guard let (screen,input) = lastCheck else { return }
         displayedInput = input
         inputTitle.stringValue = input.title
         inputButton.setAccessibilityLabel("Open Settings for " + input.title)
-        var ready = true
-        for p in Permission.allCases {
-            let row = rows[p.rawValue], ok = p == .input ? input == .ready : p.allowed
-            ready = ready && ok
-            row.stringValue = ok ? "Allowed" : "Needs access"
-            if p == .input && input.restartHint != nil { row.stringValue = "Reopen app" }
-            row.textColor = ok ? .init(rgb:0x00786F) : .init(rgb:0x994A00)
+        let mic = micStatus() == .authorized
+        showStatus(.mic,allowed:mic)
+        showStatus(.screen,allowed:screen)
+        showStatus(.input,allowed:input == .ready)
+        if let hint = input.restartHint {
+            rows[Permission.input.rawValue].stringValue = "Reopen app"
+            accessHint.stringValue = hint
+        } else {
+            accessHint.stringValue = Self.permissionHint(ready:mic && screen && input == .ready)
         }
-        accessHint.stringValue = input.restartHint ?? Self.permissionHint(ready:ready)
     }
 
     static func permissionHint(ready: Bool) -> String {
         ready ? "Click the bubble to start. Right-click it for settings."
-              : "For Microphone, turn Tandem off and on, then reopen it.\nFor Screen Recording or Accessibility, remove only Tandem (−), add this copy (+), then reopen it."
+              : "If Microphone is stuck, turn it off and on, then reopen.\nIf missing, add Tandem (+). If on, reopen. If still blocked, remove only Tandem (−) and add it back."
     }
 
-    private var requested: Set<Permission> = []
     @objc private func grant(_ sender: NSButton) {
         guard let permission = Permission(rawValue:sender.tag) else { return }
-        permission.request(prompt:requested.insert(permission).inserted,input:displayedInput)
+        // Microphone has no + button. Only its first explicit click can enroll it.
+        if permission == .mic {
+            guard micRequest != .pending else { return }
+            if micRequest == .idle && micStatus() == .notDetermined {
+                micRequest = .pending
+                requestMic { [weak self] in
+                    self?.micRequest = .finished
+                    self?.render()
+                }
+                return
+            }
+        }
+        let url = permission.settingsURL(input:displayedInput)
+        // A background Settings action may not deliver a resign-key event.
+        // Keep the visible values until the next focus or explicit reopen.
+        lastCheck = nil
+        openSettings(url)
     }
     private var entry: String { key.stringValue.trimmingCharacters(in:.whitespacesAndNewlines) }
     private(set) var saveFailed = false
@@ -296,7 +361,7 @@ enum InputAccess {
     }
 
     func windowWillClose(_ notification: Notification) {
-        refreshTask?.cancel()
+        lastCheck = nil
         clearEntry()
     }
 
