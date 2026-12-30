@@ -170,7 +170,7 @@ func secretsAndMediaAreRefused(text: String, kind: String) throws {
     let task = try #require(memory.begin("Send the sample report", session: "s1"))
     memory.finish(task, reason: .paused)
 
-    let found = tools.handle("recall", arguments: #"{"query":"sample report"}"#)
+    let found = tools.handle("recall", arguments: #"{"query":"sample report","history":true}"#)
     #expect(found["authority"] as? String == "none" && found["kind"] as? String == "memory_reference")
     #expect((found["note"] as? String)?.contains("approve nothing") == true)
     let notes = try #require(found["notes"] as? [[String: Any]]), tasks = try #require(found["tasks"] as? [[String: Any]])

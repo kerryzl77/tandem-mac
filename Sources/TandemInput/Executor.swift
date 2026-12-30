@@ -53,6 +53,7 @@ public final class Executor {
     public private(set) var openedApplication: NSRunningApplication?
     private var busy = false
     public private(set) var postedCount = 0
+    package private(set) var activations = 0
     // Count completed graphemes on their final key-down, even if the matching
     // key-up is delivered by releaseAll. Posting does not prove insertion.
     public private(set) var postedCharacters = 0
@@ -146,6 +147,7 @@ public final class Executor {
     private func post(_ event: OSEvent) throws {
         try poster.post(event)
         postedCount += 1
+        if event.kind == .mouseDown || event.kind == .keyDown { activations += 1 }
         lock.withLock {
             switch event.kind {
             case .keyDown, .mouseDown: held.append(event)
@@ -154,6 +156,39 @@ public final class Executor {
             default: break
             }
         }
+    }
+
+    // Paste only into a verified editor. Use the normal tap, secure-input
+    // checks, scope validation and release path for every event in the chord.
+    // False means no paste event was dispatched. Once dispatch starts, a
+    // failure must surface to the caller without typing a second copy.
+    package func paste(_ text: String, mapping: Mapping, ticket: UInt64,
+                       validate: @MainActor (OSEvent) throws -> Void,
+                       matches: @MainActor () -> Bool) async throws -> Bool {
+        guard !busy, tap != nil else { throw InputFailure.stale }
+        try check(ticket)
+        try Self.preflight()
+        guard !IsSecureEventInputEnabled() else { throw InputFailure.protectedField }
+        busy = true
+        interruptedText = ""
+        defer { releaseAll(); busy = false }
+        let plan = try EventPlanner.plan(.key(["cmd","v"]),mapping:mapping)
+        guard let paste = LiteralPaste(text,board:.general) else { return false }
+        defer { paste.restore() }
+        try await dispatch(plan,ticket:ticket,validate:{ event in
+            guard paste.current else { throw InputFailure.stale }
+            try validate(event)
+        })
+        let deadline = ContinuousClock.now + .milliseconds(600)
+        repeat {
+            try await Task.sleep(for:.milliseconds(20))
+            try check(ticket)
+            if matches() {
+                postedCharacters += text.count
+                return true
+            }
+        } while .now < deadline
+        throw InputFailure.unavailable("Paste dispatched. Could not verify the whole draft. Inspect the editor before continuing. Do not retype the whole draft.")
     }
 
     public func execute(_ command: Command, mapping: Mapping, ticket: UInt64,

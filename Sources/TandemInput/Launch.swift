@@ -40,7 +40,15 @@ struct LaunchState: Equatable {
     private var error: String?
     private var minimizedWindow: AXUIElement?
 
-    private func location(_ name: String) throws -> URL {
+    // The visible product can differ from the filename of the app hosting it.
+    static func matches(_ name: String, bundleID: String) -> Bool {
+        let components = bundleID.lowercased().split(separator: ".")
+        let words = name.lowercased().split(whereSeparator: \.isWhitespace)
+        guard components.count >= 3, (1...2).contains(words.count) else { return false }
+        return components.suffix(words.count).elementsEqual(words)
+    }
+
+    func location(_ name: String) throws -> URL {
         let file = name.hasSuffix(".app") ? name : name + ".app"
         let paths = ["/System/Applications", "/System/Applications/Utilities", "/Applications",
                      "/System/Library/CoreServices",
@@ -52,6 +60,21 @@ struct LaunchState: Equatable {
         if let url = workspace.urlForApplication(withBundleIdentifier: name) { return url }
         if let app = workspace.runningApplications.first(where: { $0.localizedName == name }),
            let url = app.bundleURL { return url }
+        let candidates = paths.flatMap {
+            (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath:$0),
+                    includingPropertiesForKeys:nil, options:.skipsHiddenFiles)) ?? []
+        }.filter { url in
+            guard url.pathExtension == "app", let bundle = Bundle(url:url),
+                  let identifier = bundle.bundleIdentifier,
+                  Self.matches(name,bundleID:identifier) else { return false }
+            return bundle.executableURL != nil
+        }
+        return try Self.unique(candidates,name:name)
+    }
+
+    static func unique(_ candidates: [URL], name: String) throws -> URL {
+        if candidates.count == 1 { return candidates[0] }
+        if candidates.count > 1 { throw InputFailure.unavailable("Several apps match. Use the exact application name.") }
         throw InputFailure.unavailable("Application not found: \(name)")
     }
 

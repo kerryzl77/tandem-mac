@@ -14,6 +14,42 @@ private func done(_ count: Int, posted: Int? = nil) -> BatchResult {
 
 // MARK: Effect ledger
 
+@Test func draftUncertaintyKeepsReplayGuardAndBlocksUnknownActivations() {
+    let click = Command.click(x:10,y:20,button:.left,count:1)
+    let draft = act(click,.key(["cmd","a"]),.type("Thanks"))
+    func afterLoss(_ action: Act, role: String = "AXTextField", approval: Bool = false,
+                   completed: Bool = true) -> EffectLedger {
+        var ledger = EffectLedger()
+        ledger.begin(callID:"edit",act:action,task:nil,needsApproval:approval)
+        if completed {
+            var result = done(action.commands.count)
+            result.click = ClickTarget(app:"Chat",window:"Thread",role:role,label:"Message Alex",windowID:1)
+            ledger.finish(callID:"edit",result:result)
+        }
+        ledger.connectionLost()
+        return ledger
+    }
+    var ledger = afterLoss(draft)
+    #expect(!ledger.blocksTimedSend)
+    #expect(ledger.uncertainNote() != nil)
+    if case .refuse = ledger.check(act:draft) {} else { Issue.record("Must not retype on reconnect") }
+    #expect(afterLoss(draft,role:"AXButton").blocksTimedSend)
+    #expect(afterLoss(draft,approval:true).blocksTimedSend)
+    #expect(afterLoss(draft,completed:false).blocksTimedSend)
+    #expect(!afterLoss(act(.type("Thanks"))).blocksTimedSend)
+    #expect(afterLoss(act(.type("Thanks\n"))).blocksTimedSend)
+    let paragraphs = act(.type("First\n\nSecond"))
+    var pasted = afterLoss(paragraphs)
+    #expect(!pasted.blocksTimedSend)
+    if case .refuse = pasted.check(act:paragraphs) {} else { Issue.record("Must not paste twice") }
+    #expect(afterLoss(paragraphs,completed:false).blocksTimedSend)
+    #expect(afterLoss(act(.type("First\tSecond"))).blocksTimedSend)
+    #expect(afterLoss(act(.type("First\nSecond"),.key(["return"]))).blocksTimedSend)
+    #expect(afterLoss(act(.type("Thanks"),.key(["return"]))).blocksTimedSend)
+    #expect(afterLoss(act(click)).blocksTimedSend)
+    #expect(afterLoss(act(.key(["return"]),.type("Thanks"))).blocksTimedSend)
+}
+
 @Test func keyPressLostBeforeResultIsRefusedOnceThenAllowed() {
     var ledger = EffectLedger()
     let save = act(.key(["cmd", "s"]))

@@ -44,7 +44,7 @@ public struct MemoryTools {
                 return ["status": "ok", "kind": "memory_reference", "authority": "none", "note": MemoryStore.boundary,
                         "notes": found.notes.map { ["id": $0.id, "text": $0.text, "source": $0.origin.rawValue,
                                                     "saved": stamp.string(from: $0.updated)] },
-                        "tasks": found.tasks.map { task -> [String: Any] in
+                        "tasks": (fields["history"] as? Bool == true ? found.tasks : []).map { task -> [String: Any] in
                             var row: [String: Any] = ["id": task.id, "title": task.title, "state": task.state.rawValue,
                                                       "progress": task.finished ? "finished" : task.reason == .cancelled ? "cancelled" : "unfinished",
                                                       "started": stamp.string(from: task.started)]

@@ -20,6 +20,11 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let context = CIContext()
     @MainActor public private(set) var width = 1024, height = 640
 
+    #if DEBUG
+    // A local receiver trial shares only the selected offline process.
+    @MainActor package var receiverPID: pid_t?
+    #endif
+
     @MainActor public func start(windowID: CGWindowID? = nil) async throws {
         try await Self.starting { try await self.startStream(windowID:windowID) }
     }
@@ -43,8 +48,20 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let main = Displays.main
             guard let display = content.displays.first(where: { $0.displayID == main.id })
             else { throw CaptureFailure("No main display") }
-            let own = content.applications.filter { $0.processID == getpid() }
-            filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+            func desktop() -> SCContentFilter {
+                let own = content.applications.filter { $0.processID == getpid() }
+                return SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+            }
+            #if DEBUG
+            if let receiverPID {
+                guard let receiver = content.applications.first(where: {
+                    $0.processID == receiverPID && $0.bundleIdentifier == "dev.tandem.localreceiver"
+                }) else { throw CaptureFailure("The local receiver is unavailable") }
+                filter = SCContentFilter(display:display,including:[receiver],exceptingWindows:[])
+            } else { filter = desktop() }
+            #else
+            filter = desktop()
+            #endif
             width = Int(main.widthPt)
             height = Int(main.heightPt)
             layout = Displays.all()
@@ -227,9 +244,14 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 struct QuietFrames {
     private var previous: [UInt32] = []
     private var quiet = 0
+    // A delayed first update still gets the original observation window.
+    // After visible feedback we can sample the 30 fps stream more often.
+    private(set) var cadence = Duration.milliseconds(100)
     mutating func observe(_ pixels: [UInt32]) -> Bool {
         defer { previous = pixels }
-        quiet = Self.differ(previous,pixels) ? 0 : quiet + 1
+        let changed = Self.differ(previous,pixels)
+        if changed && !previous.isEmpty { cadence = .milliseconds(50) }
+        quiet = changed ? 0 : quiet + 1
         return quiet >= 3
     }
     static func differ(_ old: [UInt32], _ new: [UInt32]) -> Bool {
@@ -324,11 +346,15 @@ extension Capture {
     @MainActor public func settle(region: CGRect?) async throws -> Bool {
         var tracker = QuietFrames()
         settled = nil
-        for _ in 0..<14 {
-            try await Task.sleep(for: .milliseconds(180))
+        // Four matching observations still establish quiet. Start with the frame
+        // already available. The first changed sample resets the quiet count.
+        var remaining = Duration.milliseconds(700)
+        while true {
             let pixels = Self.sample(try buffer(region: region))
             if tracker.observe(pixels) { settled = pixels; return true }
+            guard remaining >= tracker.cadence else { return false }
+            remaining -= tracker.cadence
+            try await Task.sleep(for:tracker.cadence)
         }
-        return false
     }
 }

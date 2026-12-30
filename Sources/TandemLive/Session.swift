@@ -23,8 +23,26 @@ private final class Channel: NSObject, LKRTCDataChannelDelegate {
     }
 }
 
+// WebRTC can return the same cached report more than once. Re-reading a quiet
+// sample must not extend the time it counts as evidence that the mic is live.
+struct ReviewSamples {
+    private var timestamp: Double?
+    private var duration: Double?
+    mutating func fresh(_ level: Double, timestamp: Double, duration: Double?) -> Double? {
+        guard (0...1).contains(level), timestamp.isFinite,
+              self.timestamp.map({ timestamp > $0 }) ?? true else { return nil }
+        if let duration {
+            guard duration.isFinite, self.duration.map({ duration > $0 }) ?? true else { return nil }
+            self.duration = duration
+        }
+        self.timestamp = timestamp
+        return level
+    }
+}
+
 @MainActor
 public final class Session: Brain {
+    private var reviewSamples = ReviewSamples()
     private let model: Model
     private let log: any SessionLog
     private let configurationOverride: Object?
@@ -86,6 +104,18 @@ public final class Session: Brain {
         return offer.sdp
     }
 
+    package static func httpIssue(status: Int, error: Object?) -> SessionIssue? {
+        if status == 401 || status == 403 { return .credential }
+        guard status == 429 else { return nil }
+        // Live can send an exhausted balance as a message without a quota code.
+        if error?["code"] as? String == "insufficient_quota" ||
+            error?["type"] as? String == "insufficient_quota" ||
+            (error?["message"] as? String)?.hasPrefix("You have no credits remaining.") == true {
+            return .quota
+        }
+        return .limited
+    }
+
     public func connect(key: String) async throws {
         let sdp = try await makeOffer()
         let path = model == .live ? "live/sessions" : "realtime/calls"
@@ -114,10 +144,10 @@ public final class Session: Brain {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = try? JSONSerialization.jsonObject(with: data) as? Object
         guard (200..<300).contains(status) else {
-            let message = (json?["error"] as? Object)?["message"] as? String ?? "unrecognized response"
+            let error = json?["error"] as? Object
+            let message = error?["message"] as? String ?? "unrecognized response"
             log.write("receive", ["type": "HTTP error", "status": status, "message": message])
-            if status == 401 || status == 403 { throw SessionIssue.credential }
-            if status == 429 { throw SessionIssue.limited }
+            if let issue = Self.httpIssue(status: status, error: error) { throw issue }
             throw Failure(log.safe("HTTP \(status) \(message)"))
         }
         let answer = model == .live ? (json?["transport"] as? Object)?["sdp"] as? String
@@ -150,6 +180,19 @@ public final class Session: Brain {
         for track in peer.receivers.compactMap(\.track) where track.kind == "audio" {
             track.isEnabled = output
         }
+    }
+
+    // Read the existing outgoing track. A user can interrupt the review before
+    // the network transcript arrives. Never open a second microphone here.
+    public func inputLevel() async -> Double? {
+        let report = await peer.statistics()
+        for row in report.statistics.values where row.type == "media-source" {
+            if let level = row.values["audioLevel"] as? NSNumber {
+                return reviewSamples.fresh(level.doubleValue, timestamp:row.timestamp_us,
+                    duration:(row.values["totalSamplesDuration"] as? NSNumber)?.doubleValue)
+            }
+        }
+        return nil
     }
 
     public func logStats() async {

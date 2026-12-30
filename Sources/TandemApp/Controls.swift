@@ -55,6 +55,35 @@ struct SessionState {
     }
 }
 
+@MainActor final class ReviewAudio {
+    private var lastSample: ContinuousClock.Instant?
+    private(set) var interrupted = false
+
+    func observe(_ level: Double, started: ContinuousClock.Instant, decision: Decision) {
+        lastSample = started
+        if level >= 0.035 {
+            interrupted = true
+            decision.resolve(false,source:.voice)
+        }
+    }
+
+    func quiet(at now: ContinuousClock.Instant) -> Bool {
+        !interrupted && lastSample.map { now - $0 < .milliseconds(300) } == true
+    }
+
+    // Keep the same decision open through the next microphone reading. A quiet
+    // reading requested before zero cannot cover speech at the end of the countdown.
+    func quietThroughDeadline(clock: any SessionClock) async -> Bool {
+        let end = clock.now
+        guard quiet(at:end) else { return false }
+        while !interrupted && !Task.isCancelled && clock.now - end < .milliseconds(200) {
+            if let lastSample, lastSample >= end { return true }
+            do { try await clock.sleep(until:clock.now + .milliseconds(10)) } catch { return false }
+        }
+        return false
+    }
+}
+
 @MainActor final class Decision {
     private let clock: any SessionClock
     init(clock: any SessionClock = SystemSessionClock()) { self.clock = clock }
@@ -62,30 +91,91 @@ struct SessionState {
     private var timer: Task<Void,Never>?
     var pending: Bool { continuation != nil }
 
-    func ask(timeout: Duration = .seconds(60)) async -> Bool {
-        guard !pending else { return false }
+    static let seconds = 5
+    static let explicitSeconds = 15
+    static let explicitHint = "Yes or No  ·  Expires in \(explicitSeconds)s"
+    enum Source: String { case countdown, tab, button, typed, voice, escape, timeout, interrupted }
+    private(set) var source: Source = .interrupted
+    private(set) var expired = false
+    private var timed = false
+    private var generation = 0
+    func ask(timeout: Duration = .seconds(Decision.explicitSeconds), seconds: Int = Decision.seconds,
+             countdown: (@MainActor (Int) async -> Bool)? = nil,
+             fallback: (() -> Void)? = nil,
+             visible: (@MainActor () -> Bool)? = nil) async -> Bool {
+        guard !pending, !Task.isCancelled else { return false }
+        expired = false
+        timed = countdown != nil
+        source = .interrupted
+        generation += 1
+        let own = generation
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
-                let deadline = clock.now + timeout
+                let started = clock.now
                 timer = Task { [weak self,clock] in
-                    do { try await clock.sleep(until:deadline) } catch { return }
-                    guard !Task.isCancelled else { return }
-                    self?.resolve(false)
+                    var deadline = started + timeout
+                    if let countdown {
+                        // AppKit can deliver the initial occlusion notification
+                        // after orderFront returns. Keep cancellation live and
+                        // start the entire interval only when actually visible.
+                        if let visible {
+                            while !visible() {
+                                guard clock.now - started < .milliseconds(250) else {
+                                    if self?.generation == own { self?.resolve(false) }
+                                    return
+                                }
+                                do { try await clock.sleep(until:clock.now + .milliseconds(16)) } catch { return }
+                                guard !Task.isCancelled, self?.generation == own, self?.pending == true else { return }
+                            }
+                        }
+                        deadline = (visible == nil ? started : clock.now) + .seconds(seconds)
+                        for remaining in (0..<seconds).reversed() {
+                            let due = deadline - .seconds(remaining)
+                            do { try await clock.sleep(until:due) } catch { return }
+                            guard !Task.isCancelled, self?.generation == own else { return }
+                            // A blocked UI, sleep or hidden review cannot give permission.
+                            let ready = clock.now - due < .milliseconds(500) ? await countdown(remaining) : false
+                            // No, Esc, voice or Tab can resolve this decision during the final sample.
+                            guard !Task.isCancelled, self?.generation == own, self?.pending == true else { return }
+                            guard ready, clock.now - due < .milliseconds(500) else {
+                                if let fallback {
+                                    self?.timed = false
+                                    fallback()
+                                    do { try await clock.sleep(until:clock.now + timeout) } catch { return }
+                                    guard !Task.isCancelled, self?.generation == own else { return }
+                                    self?.expired = true
+                                }
+                                self?.resolve(false)
+                                return
+                            }
+                        }
+                        self?.resolve(true,source:.countdown)
+                    } else {
+                        do { try await clock.sleep(until:deadline) } catch { return }
+                        guard !Task.isCancelled, self?.generation == own else { return }
+                        self?.expired = true
+                        self?.resolve(false)
+                    }
                 }
             }
-        } onCancel: { Task { @MainActor in self.resolve(false) } }
+        } onCancel: { Task { @MainActor in if self.generation == own { self.resolve(false) } } }
     }
 
-    func resolve(_ value: Bool) {
+    func resolve(_ value: Bool, source: Source = .interrupted) {
+        guard pending else { return }
+        // Only the countdown and guarded Tab path verify visibility and audio.
+        // A stray Yes must also disarm the timer before it can send.
+        let valid = timed ? source == .countdown || source == .tab : source == .typed || source == .button
+        self.source = expired ? .timeout : (value && !valid ? .interrupted : source)
         timer?.cancel()
         let c = continuation
         continuation = nil
-        c?.resume(returning:value)
+        c?.resume(returning:value && valid && !expired)
     }
 
     func respond(_ answer: String) {
-        resolve(answer.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() == "yes")
+        resolve(answer.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() == "yes",source:.typed)
     }
 }
 
@@ -177,6 +267,22 @@ enum Shortcut: Int, CaseIterable {
     private var reference: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private var stopReference: EventHotKeyRef?
+    private var sendReference: EventHotKeyRef?
+    private var sendID: UInt32 = 0x80000000
+    private var sendEarly: (() -> Void)?
+    var tabActive: Bool { sendReference != nil }
+    @discardableResult func reviewTab(_ send: (() -> Void)?) -> Bool {
+        if let sendReference { UnregisterEventHotKey(sendReference) }
+        sendReference = nil
+        sendEarly = nil
+        guard let send else { return true }
+        sendID &+= 1
+        let id = EventHotKeyID(signature:0x544E444D,id:sendID)
+        guard handler != nil, RegisterEventHotKey(UInt32(kVK_Tab),0,id,
+                GetApplicationEventTarget(),0,&sendReference) == noErr else { return false }
+        sendEarly = send
+        return true
+    }
     private(set) var stopID: UInt32 = 100
     var stop: () -> Void = {}
     var fire: () -> Void = {}
@@ -197,6 +303,7 @@ enum Shortcut: Int, CaseIterable {
     // Use separate IDs so Stop can never start another session. Ignore a
     // delayed press from an older session even if a new one has already begun.
     func dispatch(_ id: UInt32) -> Bool {
+        if tabActive && id == sendID { sendEarly?(); return true }
         if stopReference != nil && id == stopID { stop(); return true }
         if reference != nil && (1...UInt32(Shortcut.allCases.count)).contains(id) { fire(); return true }
         return false
@@ -228,6 +335,7 @@ enum Shortcut: Int, CaseIterable {
     isolated deinit {
         if let reference { UnregisterEventHotKey(reference) }
         if let stopReference { UnregisterEventHotKey(stopReference) }
+        if let sendReference { UnregisterEventHotKey(sendReference) }
         if let handler { RemoveEventHandler(handler) }
     }
 }

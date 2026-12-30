@@ -57,8 +57,20 @@ import TandemCore
         package var updated: ContinuousClock.Instant
         /// The request number that created or last revised the task.
         package var request: Int
+        var showUpdates = false
+        var codexThrough: Int?
+
+        mutating func setScope(_ args:[String:Any], words:String) {
+            showUpdates = args["show_updates"] as? Bool == true
+            codexThrough = args["codex_updates"] as? Bool == true && RoutineSend.mentions("Codex",in:words) ? request : nil
+        }
     }
 
+    // A status turn can leave an earlier watch intact. The turn itself
+    // cannot submit an update under that standing instruction.
+    func retainedUpdates(in request:Int) -> Bool {
+        open.contains { $0.request < request && $0.codexThrough == request }
+    }
     package private(set) var items = [Item]()
     package var open: [Item] { items.filter { $0.state.isOpen } }
 
@@ -74,6 +86,60 @@ import TandemCore
     private var checking = [(id: String, revision: Int)]()
     package var checkingSeveral: Bool { checking.count > 1 }
     private var expiredInCheck = false
+    /// Goals with an action the user declined at review, and the user turn it happened in. The mark stays with the goal through revisions, other tasks, new words and
+    /// new connections. It goes when the goal is cancelled, or finished after a later request
+    /// in which an action for this same goal cleared its review and
+    /// all of that action ran. A Yes for another goal, or a partly run action, releases nothing.
+    private var declined = [String: Int]()
+    /// Completion evidence only. Never consulted by the executor as authority for another action.
+    /// Invalidated by a new decline or a change of goal, independent of intervening questions.
+    private var executions = [String: Int]()
+    /// Goals a risky action was held back for because it named none of them. It was never
+    /// shown to the user and did not run. The hold outlives other turns, other tasks' approvals
+    /// and new connections. It ends when one of these goals is named and its action reviewed:
+    /// the others are freed at the review, and the named one after a No (which marks it
+    /// declined) or once all of the approved action ran. Cancelling a goal frees it too.
+    // The user agreed but the desktop target changed before execution.
+    // Keep this separate from a refusal or an action missing a task ID.
+    private var invalidated = [String:String]()
+    package func invalidateReview(_ goal: String, reason: String) {
+        guard items.contains(where:{ $0.id == goal && $0.state.isOpen }) else { return }
+        invalidated[goal] = reason
+        executions[goal] = nil
+    }
+    private var withheld = Set<String>()
+    package func withhold(_ ids: [String]) {
+        withheld.formUnion(ids.filter { id in items.contains { $0.id == id && $0.state.isOpen } })
+    }
+    /// The held action was sent again for this goal and shown to the user. keep: the user said
+    /// Yes and the action has yet to run in full, so this goal stays held.
+    package func reviewedWithheld(_ id: String, keep: Bool) {
+        guard withheld.contains(id) else { return }
+        withheld = keep ? [id] : []
+    }
+    package func isWithheld(_ id: String) -> Bool { withheld.contains(id) }
+    /// The tasks of the check that is running.
+    package var checked: [String] { checking.map(\.id) }
+
+    /// The user declined an action while this goal was the one being worked on.
+    package func decline(_ id: String?, turn: Int) {
+        guard let id, items.contains(where: { $0.id == id && $0.state.isOpen }) else { return }
+        invalidated[id] = nil
+        declined[id] = turn
+        executions[id] = nil
+    }
+    /// Every command of an action the user approved for this goal ran during this request.
+    /// revision: the goal's revision when the user said Yes. A goal revised since is another goal.
+    package func approved(_ id: String, turn: Int, revision: Int) {
+        guard items.contains(where: { $0.id == id && $0.state.isOpen && $0.revision == revision }) else { return }
+        withheld.remove(id)
+        invalidated[id] = nil
+        executions[id] = turn
+    }
+    package func isDeclined(_ id: String) -> Bool {
+        guard let since = declined[id] else { return false }
+        return (executions[id] ?? since) <= since
+    }
 
     package init(clock: any SessionClock, minimumWakeGap: Duration = .seconds(5),
                  backoffCap: Duration = .seconds(600), idleWakeLimit: Int = 3) {
@@ -93,6 +159,10 @@ import TandemCore
             "properties": [
                 "op": ["type": "string", "enum": ["create", "revise", "wait", "progress", "done", "cancel", "list"]] as [String: Any],
                 "id": ["type": "string", "description": "Task id from an earlier result, such as t1. Needed for every op except create and list."] as [String: Any],
+                "codex_updates": ["type":"boolean","description":"On create or revise only, true if the user asked to send ongoing updates to Codex."] as [String:Any],
+                "show_updates": ["type":"boolean","description":"On create or revise only, true if the user requested pinned updates."] as [String:Any],
+                "keep_updates": ["type":"array","items":["type":"string"],"description":"On list in a new user turn, task IDs whose existing Codex send scope the new input leaves unchanged. Include the complete new user input in follow_up. Never include a withdrawal or revision."] as [String:Any],
+                "follow_up": ["type":"string","description":"Verbatim new user turn for keep_updates."] as [String:Any],
                 "goal": ["type": "string", "description": "For create and revise: the user's whole goal in full."] as [String: Any],
                 "condition": ["type": "string", "description": "For wait: what must be true on the screen, e.g. READY appears in the TextEdit document."] as [String: Any],
                 "kind": ["type": "string", "enum": ["change", "timed", "both"],
@@ -106,17 +176,20 @@ import TandemCore
     ]
 
     /// Runs one `tasks` call given as JSON text.
-    package func handle(json: String, turn: Turn, request: Int, unseen: Bool = false) -> [String: Any] {
+    package func handle(json: String, turn: Turn, request: Int, unseen: Bool = false, approval: Int? = nil, words:String = "") -> [String: Any] {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data),
               let arguments = object as? [String: Any]
         else { return failure("The arguments must be one JSON object with an op field.") }
-        return handle(arguments, turn: turn, request: request, unseen: unseen)
+        return handle(arguments, turn: turn, request: request, unseen: unseen, approval: approval, words:words)
     }
 
     /// Runs one `tasks` call. A failed call changes nothing. unseen: the screen has changed
     /// since the model's last screenshot. A new watch does not count that change, so it is told.
-    package func handle(_ arguments: [String: Any], turn: Turn, request: Int, unseen: Bool = false) -> [String: Any] {
+    /// approval: the count of times the user has asked, which moves even when the words repeat.
+    /// A No and a Yes are compared on it. Without one, the request number stands in.
+    package func handle(_ arguments: [String: Any], turn: Turn, request: Int, unseen: Bool = false,
+                        approval: Int? = nil, words:String = "") -> [String: Any] {
         guard let op = arguments["op"] as? String else { return failure("op is missing.") }
         let now = clock.now
         if turn == .hostWake, expiredInCheck, op != "list" {
@@ -124,12 +197,19 @@ import TandemCore
         }
         switch op {
         case "list":
+            if turn == .user, !words.isEmpty, arguments["follow_up"] as? String == words, let ids = arguments["keep_updates"] as? [String] {
+                for i in items.indices where items[i].state.isOpen && ids.contains(items[i].id)
+                    && items[i].codexThrough == request - 1 && !isDeclined(items[i].id) {
+                    items[i].codexThrough = request
+                }
+            }
             return success(nil)
         case "create":
             guard turn == .user else { return failure("Only a user turn can create a task. No user spoke in this turn.") }
             guard let goal = text(arguments["goal"]) else { return failure("create needs a non-empty goal.") }
             counter += 1
             items.append(Item(id: "t\(counter)", goal: goal, created: now, updated: now, request: request))
+            items[items.count-1].setScope(arguments,words:words)
             return success(items.count - 1)
         default:
             break
@@ -149,6 +229,9 @@ import TandemCore
             item.goal = goal
             item.revision += 1
             item.request = request
+            item.setScope(arguments,words:words)
+            // A Yes was for the goal as it read then. The revised goal needs its own.
+            executions[id] = nil
             // The old condition belonged to the old goal. It must not wake anything now.
             // The model sets a new wait if the new goal needs one.
             item.watch = nil
@@ -216,11 +299,28 @@ import TandemCore
             guard turn == .user || state != .needsUser else {
                 return failure("The time limit for \(id) has passed and it was handed back to the user. Only a user turn can close it.")
             }
+            if let reason = invalidated[id] {
+                return failure(reason + " Check the current target and obtain a fresh review before completing this task.")
+            }
+            if withheld.contains(id) {
+                return failure("An action that needs the user's approval was held back because it named no task, so it did not run and \(id) is not done. Call progress for the task it belongs to and send the action again for review.")
+            }
+            // A later verification can close the same revision. A stale callback cannot.
+            let asked = approval ?? request
+            if declined[id] != nil, isDeclined(id) || (executions[id] ?? 0) > asked {
+                return failure("The user declined an action for \(id), so it is not done. It can finish only after the user asks again and the action for this task clears a new review and runs in full. Record what remains with progress, or cancel it.")
+            }
+            declined[id] = nil
+            executions[id] = nil
             item.result = result
             item.state = .done
             item.watch = nil
             markProgress(id)
         default:
+            declined[id] = nil
+            executions[id] = nil
+            invalidated[id] = nil
+            withheld.remove(id)
             item.state = .cancelled
             item.watch = nil
             markProgress(id)
@@ -389,7 +489,7 @@ import TandemCore
             if let watch = item.watch { lines.append("  Condition: \(watch.condition)") }
             if let progress = item.progress { lines.append("  Progress so far: \(progress)") }
         }
-        lines.append("Verify each condition on this screenshot before acting. If it holds, act once, then call tasks done with the result. If it does not hold yet, call tasks wait to keep watching. This turn cannot create or revise tasks.")
+        lines.append("Check the destination on a fresh screen. Continue unfinished steps within the original goal, verify the result, then call tasks done. If still blocked, call tasks wait and avoid repeating unchanged status. This turn cannot create or revise tasks.")
         return lines.joined(separator: "\n")
     }
 
@@ -415,6 +515,10 @@ import TandemCore
                 var line = "- \(item.id), revision \(item.revision), \(item.state.rawValue): \(goal)"
                 if let watch = item.watch { line += "\n  Watching for: \(watch.condition) (\(watch.kind.rawValue))" }
                 if let progress = item.progress { line += "\n  Progress: \(progress)" }
+                if executions[item.id] != nil { line += "\n  Reviewed action ran on this Mac. Verify the result before continuing. Do not repeat it." }
+                if isDeclined(item.id) { line += "\n  The user declined an action for this goal. It is unfinished." }
+                if let reason = invalidated[item.id] { line += "\n  " + reason }
+                if withheld.contains(item.id) { line += "\n  An action that needs approval was held back because it named no task. It did not run. Call progress for its task, then send the action again." }
                 lines.append(line)
             }
             if tasks.isEmpty { lines.append("None.") }
@@ -482,6 +586,10 @@ import TandemCore
                                   "state": item.state.rawValue, "request": item.request]
         if let progress = item.progress { out["progress"] = progress }
         if let result = item.result { out["result"] = result }
+        if executions[item.id] != nil { out["reviewed_action"] = "Ran locally. Verify the result without submitting it again." }
+        if isDeclined(item.id) { out["declined"] = "The user declined an action for this goal. It is unfinished." }
+        if let reason = invalidated[item.id] { out["held"] = reason }
+        else if withheld.contains(item.id) { out["held"] = "An action that needs approval was held back because it named no task. Name its task and send it again." }
         if let watch = item.watch {
             var w: [String: Any] = ["condition": watch.condition, "kind": watch.kind.rawValue,
                                     "checks": watch.checks, "paused": watch.paused]

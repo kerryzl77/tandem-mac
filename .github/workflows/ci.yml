@@ -10,6 +10,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify the send model and Swift test cases
+        working-directory: Tests/Fixtures
+        run: |
+          python3 -B -m unittest -v test_send_lifecycle
+          python3 -B test_send_lifecycle.py --check send-vectors.json
       - name: Build and test without network or API credentials
         shell: zsh -eo pipefail {0}
         run: |

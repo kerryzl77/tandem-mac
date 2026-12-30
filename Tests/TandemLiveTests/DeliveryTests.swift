@@ -446,6 +446,11 @@ func aRefusalTheModelReceivedEndsTheDoubt(then: String) async throws {
     await d.act(more[0],more[1],more[2])          // The model does not flag it. The ledger still wants a Yes.
     #expect(d.ran.count == 1 && d.held == 3)
     await d.act(more[0],more[1],more[2],risky:true)
+    // No approval can cover both an edit and its submission. An isolated
+    // repeat still needs fresh review after the earlier approval was lost.
+    #expect(d.ran.count == 1 && d.held == 3)
+    #expect(!d.wire.rows.contains { $0["type"] as? String == "needs_confirmation" })
+    await d.act(more[0],more[1],risky:true)
     #expect(d.ran.count == 2 && d.held == 3)
     #expect(d.wire.rows.contains { $0["type"] as? String == "needs_confirmation" })
     await d.look()

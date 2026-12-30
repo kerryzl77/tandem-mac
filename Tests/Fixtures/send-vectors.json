@@ -1,0 +1,138 @@
+[
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate tick tick tick tick",
+    "phase": "timer",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tick tick tick tick tick reserve post commit receipt ack",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab tick tab reserve post ack commit receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate cancel old_answer old_tab tick reserve post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve draft_changed post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve disconnect recover inconclusive retry_by_user",
+    "phase": "unknown",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post crash commit recover receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post disconnect recover inconclusive automatic_retry retry_by_user commit receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve post reject investigate absence_proved automatic_retry",
+    "phase": "retry_prompt",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post reject investigate absence_proved retry_by_user reserve post retry_commit receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 2
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve post crash recover inconclusive disclose_risk automatic_retry",
+    "phase": "warned",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user reserve commit receipt post",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 2,
+    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user reserve post retry_commit receipt commit",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 2
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post stop commit receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate tab tick expire yes reserve post",
+    "phase": "cancelled",
+    "policy": "explicit",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate yes reserve post commit receipt",
+    "phase": "delivered",
+    "policy": "explicit",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate reserve post commit receipt",
+    "phase": "delivered",
+    "policy": "waiver",
+    "posts": 1
+  }
+]

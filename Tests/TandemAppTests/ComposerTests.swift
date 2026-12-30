@@ -153,7 +153,7 @@ import Testing
     _ = NSApplication.shared
     let c = Composer(); defer { c.done() }
     c.bubble.render(.acting,"Clicking Save",active:true,title:"Write CEDAR, wait, then MAPLE")
-    #expect(c.texts.contains("Write CEDAR, wait, then MAPLE"))
+    #expect(c.texts.contains("Clicking Save"))
     c.bubble.render(.thinking,"Working on your request…",active:true,title:"Write CEDAR, wait, then MAPLE")
     #expect(c.texts.contains("Write CEDAR, wait, then MAPLE"))
     c.bubble.render(.idle,"Stopped",title:"Write CEDAR, wait, then MAPLE")
@@ -221,6 +221,12 @@ import Testing
     #expect(sent == ["Write BIRCH"] && c.field.stringValue.isEmpty)
     #expect(try app.startsWithMicrophone(.textField) == false)
     app.hasMicrophone = { true }
+    app.microphoneAllowed = { false }
+    #expect(try app.startsWithMicrophone(.textField) == false)
+    app.open(control:.bubble)
+    #expect(!app.busy && setups == 0 && c.panel.isVisible)
+    #expect(message()?.contains("Microphone access is off") == true)
+    app.microphoneAllowed = { true }
     #expect(try app.startsWithMicrophone(.textField) && app.startsWithMicrophone(.bubble))
 }
 
@@ -238,5 +244,32 @@ import Testing
     c.field.stringValue = ""
     app.open("Older request",control:.bubble)
     #expect(c.bubble.draft == "Older request")
+}
+@MainActor @Test func lateKeychainResponseCannotRestartAfterStop() async throws {
+    _ = NSApplication.shared
+    let app = Controller(), c = Composer(bubble:app.bubble)
+    app.renderOffscreen = true
+    defer { c.done() }
+    var reply: CheckedContinuation<String?,Never>?
+    var starts = 0
+    app.waitForKey(initial:"Check this draft",read:{
+        await withCheckedContinuation { reply = $0 }
+    },start:{ _ in starts += 1 })
+    for _ in 0..<1000 where reply == nil { await Task.yield() }
+    let pending = try #require(reply)
+    #expect(app.busy)
+    c.pressReturn("Newer words")
+    #expect(c.field.stringValue == "Newer words")
+    c.field.stringValue = ""
+    app.stop()
+    #expect(!app.busy)
+    #expect(c.bubble.draft == "Check this draft")
+    pending.resume(returning:"fixture")
+    for _ in 0..<20 { await Task.yield() }
+    #expect(!app.busy && starts == 0)
+    app.waitForKey(initial:nil,read:{ throw Vault.Status(code:-128) },start:{ _ in starts += 1 })
+    for _ in 0..<1000 where app.busy { await Task.yield() }
+    #expect(!app.busy && starts == 0)
+    #expect(SessionNotice.failure(Vault.Status(code:-128)).contains("Keychain"))
 }
 #endif

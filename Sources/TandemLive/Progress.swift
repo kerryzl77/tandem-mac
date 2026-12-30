@@ -9,7 +9,12 @@ struct Progress {
     private var waits = 0
     private var lookID: String?
     private var lastOK = false
+    // Independent work can succeed after a failed reviewed step. Keep its
+    // outcome until the completion check for this turn has run.
+    private var reviewedFailure = false
     private var settled = false
+    // An action reached the executor since the last answer, so its result is still owed a check.
+    private(set) var acted = false
 
     mutating func refusal(_ act: Act) -> String? {
         // Neither a look nor inserting a wait buys another identical retry.
@@ -23,6 +28,9 @@ struct Progress {
             if identical > 3 { return "Retry limit reached. Choose another approach." }
         }
         if pending && !work.isEmpty && act.frame_id != lookID {
+            // Switching apps cannot repeat the prior submission. Keep the
+            // pending check for subsequent input, including a second Return.
+            if work.count == 1, case .openApp = work[0], act.review == nil { return nil }
             return "Inspect the effect with look before repeating a consequential action."
         }
         return nil
@@ -42,13 +50,20 @@ struct Progress {
             return
         }
         guard let act else { lastOK = true; return }
+        acted = true
         lastOK = !result.results.isEmpty && result.results.allSatisfy { $0 == .ok }
-        if approved { pending = true }
+        if approved {
+            pending = true
+            if !lastOK { reviewedFailure = true }
+        }
         else if act.frame_id == lookID && lastOK { pending = false }
         lookID = nil
     }
 
     var problem: String? {
+        if reviewedFailure {
+            return "A reviewed action failed or ran only in part. Verify the outcome at the destination. Report any uncertainty without repeating it."
+        }
         guard lastOK else { return "The last action failed. Check what happened before answering." }
         guard settled else { return "The screen is still changing. Check the settled result." }
         return nil

@@ -385,3 +385,136 @@ import Testing
         #expect(board.open.first?.watch?.deadline == nil)
     }
 }
+
+// 28 December: after the user declined a send, the model called done and the board and memory
+// recorded success with nothing sent. A goal with a declined action cannot be finished until a
+// later request in which the user approved an action. Nothing else removes the mark.
+@MainActor @Test func aDeclinedGoalCannotBeMarkedDone() throws {
+    let board = TaskBoard(clock: ManualClock())
+    let send = newID(board.handle(["op": "create", "goal": "Send the sample letter"], turn: .user, request: 1))
+    let other = newID(board.handle(["op": "create", "goal": "Rename the notes file"], turn: .user, request: 1))
+    board.decline(send, turn: 1)
+    let refused = board.handle(["op": "done", "id": send, "result": "Receipt reference MAGNOLIA"], turn: .user, request: 1)
+    failed(refused)
+    var item = try #require(board.items.first { $0.id == send })
+    #expect(item.state == .active && item.result == nil && board.isDeclined(send))
+    #expect(((refused["open"] as? [[String: Any]])?.first { $0["id"] as? String == send })?["declined"] != nil)
+    #expect(board.seed(limitCharacters: 6000).contains("declined"))
+    // An approval given before the No, in the same request, finishes nothing.
+    board.approved(send, turn: 1, revision: 1)
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 1))
+    // Progress and waiting are still truthful records of an unfinished goal.
+    ok(board.handle(["op": "progress", "id": send, "note": "Not sent. The user said no."], turn: .user, request: 1))
+    // Revising it, working on another task, later requests and a watch check change nothing.
+    ok(board.handle(["op": "revise", "id": send, "goal": "Send the second draft"], turn: .user, request: 2))
+    ok(board.handle(["op": "progress", "id": other, "note": "Renamed"], turn: .user, request: 2))
+    board.userSpoke()
+    for request in [2, 3] {
+        failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: request))
+        failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .hostWake, request: request))
+    }
+    // The other goal was never declined and finishes as usual.
+    ok(board.handle(["op": "done", "id": other, "result": "Renamed"], turn: .user, request: 3))
+    // Approval without a fully executed matching revision cannot finish the goal.
+    board.approved(send, turn: 3, revision: 1)
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 4))
+    // A Yes for another goal in this request releases nothing here.
+    let third = newID(board.handle(["op": "create", "goal": "Check another note"], turn: .user, request: 4))
+    board.approved(third, turn: 4, revision: 1)
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 4))
+    ok(board.handle(["op": "done", "id": third, "result": "Checked"], turn: .user, request: 4))
+    // A new No after a Yes for the same goal holds it again.
+    board.approved(send, turn: 4, revision: 2)
+    board.decline(send, turn: 4)
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 4))
+    // A new request, a Yes for this goal in it, and the goal can finish.
+    board.approved(send, turn: 5, revision: 2)
+    #expect(!board.isDeclined(send))
+    #expect(board.seed(limitCharacters:6000).contains("Reviewed action ran"))
+    ok(board.handle(["op": "done", "id": send, "result": "Sent after approval"], turn: .user, request: 6))
+    item = try #require(board.items.first { $0.id == send })
+    #expect(item.state == .done && item.result == "Sent after approval" && !board.isDeclined(send))
+}
+
+// Cancelling a declined goal is truthful and clears the mark. A goal that is closed is never marked.
+@MainActor @Test func aDeclinedGoalCanBeCancelled() throws {
+    let board = TaskBoard(clock: ManualClock())
+    let send = newID(board.handle(["op": "create", "goal": "Send the sample letter"], turn: .user, request: 1))
+    board.decline(send, turn: 1)
+    board.decline("t9", turn: 1)
+    board.decline(nil, turn: 1)
+    ok(board.handle(["op": "cancel", "id": send], turn: .user, request: 1))
+    #expect(!board.isDeclined(send) && !board.isDeclined("t9") && board.open.isEmpty)
+    board.decline(send, turn: 2)
+    #expect(!board.isDeclined(send))
+}
+
+// A Yes is for the goal as it read at the review. Revising the goal afterwards, or an approved
+// action that finishes after the revision, releases nothing: the new goal needs its own Yes.
+@MainActor @Test func revisingAGoalDropsItsApproval() throws {
+    let board = TaskBoard(clock: ManualClock())
+    let send = newID(board.handle(["op": "create", "goal": "Send the first draft"], turn: .user, request: 1))
+    board.decline(send, turn: 1)
+    board.approved(send, turn: 2, revision: 1)
+    ok(board.handle(["op": "revise", "id": send, "goal": "Send a second draft to someone else"], turn: .user, request: 2))
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 2))
+    // The action approved for revision 1 reports after the revision.
+    board.approved(send, turn: 2, revision: 1)
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 2))
+    #expect(board.isDeclined(send) && board.open.first?.result == nil)
+    board.approved(send, turn: 2, revision: 2)
+    ok(board.handle(["op": "done", "id": send, "result": "Second draft sent after approval"], turn: .user, request: 2))
+}
+
+// The history gives repeated words the same request number. The approval count still moves,
+// so a No and a later Yes in the same numbered request are told apart, and a Yes from an
+// earlier turn is not reused.
+@MainActor @Test func approvalsAreCountedByUserTurn() throws {
+    let board = TaskBoard(clock: ManualClock())
+    let send = newID(board.handle(["op": "create", "goal": "Send the letter"], turn: .user, request: 1, approval: 1))
+    board.decline(send, turn: 1)
+    board.approved(send, turn: 2, revision: 1)
+    #expect(!board.isDeclined(send))
+    failed(board.handle(["op": "done", "id": send, "result": "Sent"], turn: .user, request: 1, approval: 1))
+    ok(board.handle(["op": "done", "id": send, "result": "Sent the letter"], turn: .user, request: 1, approval: 3))
+}
+
+// A risky action that named no task was held back. None of the goals it could belong to can be
+// marked done until the hold is released. Other operations and other goals are untouched.
+@MainActor @Test func aHeldGoalCannotBeMarkedDone() throws {
+    let board = TaskBoard(clock: ManualClock())
+    let a = newID(board.handle(["op": "create", "goal": "Send the sample letter"], turn: .user, request: 1))
+    let b = newID(board.handle(["op": "create", "goal": "Check the calendar"], turn: .user, request: 2))
+    let c = newID(board.handle(["op": "create", "goal": "Observe OAK"], turn: .user, request: 3))
+    board.withhold([a, b, "t9"])
+    #expect(board.isWithheld(a) && board.isWithheld(b) && !board.isWithheld(c) && !board.isWithheld("t9"))
+    let refused = board.handle(["op": "done", "id": a, "result": "Receipt reference ORCHID"], turn: .user, request: 3)
+    failed(refused)
+    #expect(((refused["open"] as? [[String: Any]])?.first { $0["id"] as? String == a })?["held"] != nil)
+    failed(board.handle(["op": "done", "id": b, "result": "Checked"], turn: .hostWake, request: 3))
+    ok(board.handle(["op": "progress", "id": a, "note": "Not sent yet"], turn: .user, request: 3))
+    ok(board.handle(["op": "done", "id": c, "result": "OAK seen"], turn: .user, request: 3))
+    ok(board.handle(["op": "cancel", "id": b], turn: .user, request: 3))
+    #expect(!board.isWithheld(b) && board.items.first?.state == .active && board.items.first?.result == nil)
+    // A review for a goal outside the hold changes nothing.
+    board.withhold([b, c, "t9"])
+    board.reviewedWithheld("t9", keep: false)
+    board.reviewedWithheld(c, keep: true)
+    #expect(board.isWithheld(a) && !board.isWithheld(b) && !board.isWithheld(c))
+    let d = newID(board.handle(["op": "create", "goal": "Check the calendar again"], turn: .user, request: 4))
+    board.withhold([d])
+    // A Yes for one held goal frees the others and keeps it held until all of its action ran.
+    board.reviewedWithheld(a, keep: true)
+    #expect(board.isWithheld(a) && !board.isWithheld(d))
+    failed(board.handle(["op": "done", "id": a, "result": "Sent"], turn: .user, request: 4))
+    board.approved(a, turn: 4, revision: 2)
+    #expect(board.isWithheld(a))
+    board.approved(a, turn: 4, revision: 1)
+    ok(board.handle(["op": "done", "id": a, "result": "Sent after approval"], turn: .user, request: 4))
+    // A No for a held goal frees the others. The declined mark keeps that goal unfinished.
+    board.withhold([d])
+    board.decline(d, turn: 4)
+    board.reviewedWithheld(d, keep: false)
+    #expect(!board.isWithheld(d) && board.isDeclined(d))
+    failed(board.handle(["op": "done", "id": d, "result": "Checked"], turn: .user, request: 4))
+}

@@ -1,55 +1,104 @@
 # Tandem for Mac
 
-**Work with your Mac, out loud.** Ask Tandem to check a flight, compare car rentals and put the numbers in a PDF. Change your mind halfway through. You can speak, type or take the keyboard yourself.
+**Control your Mac by voice. Tandem talks back.**
 
-[![Watch the 57-second demo of Tandem checking a flight, catching a young driver fee and emailing a trip summary](docs/cover.png)](https://kerryzl77.github.io/tandem-mac/)
+> “Type ‘Dinner at six’ in TextEdit.”\
+> “Make it seven and read it back.”
 
-[Watch the demo](https://kerryzl77.github.io/tandem-mac/) · [Download MP4](https://raw.githubusercontent.com/kerryzl77/tandem-mac/main/docs/tandem.mp4) · [English captions](docs/tandem.vtt)
+You see *Dinner at seven* in the document and hear Tandem read it aloud.
 
-The rental quote is $166.61 for three days. There’s a catch. The driver is 24. At $22 a day, the fee adds $66. Watch Tandem check the policy, ask Claude Code for a one-page comparison and send it through Gmail after approval.
+Tandem is an open-source app that can see your screen, click and type for you. Ask it to watch for a reply in one window while it takes notes in another.
 
-The film reenacts a supervised Mac session with AI-generated voices. We shortened the conversation, omitted an unsuccessful approval attempt and used “San Francisco Trip” for the filename and email subject. The prices are estimates from that session. Nothing was booked.
+[Get started](#get-started) · [Controls](#stay-in-control) · [Privacy](#privacy)
 
-## Before you start
+## Get started
 
-This is a **source preview for Apple silicon**. The build uses an ad hoc signature and has no Apple notarization or packaged installer. A person still needs to test a fresh installation.
+You’ll need an Apple silicon Mac and Apple’s Command Line Tools with Swift 6.2 or later. If you’re missing the tools, run `xcode-select --install` in Terminal and follow the prompts.
 
-- **Screen and audio.** Tandem sends screen video, snapshots, instructions and action results directly to OpenAI, even when you type. Microphone audio is sent when the mic is on. Close private windows on every display before starting. Testing a key contacts OpenAI. Live usage is billed to your API account.
-- **Memory is on by default.** Tandem saves notes and task summaries in `~/Library/Application Support/Tandem/Memory/memory.json` and includes saved context in later sessions sent to OpenAI. Right-click the bubble and choose **Memory** to inspect, edit, remove or erase items. Uncheck **Remember Across Sessions** to turn memory off. A saved task needs a new instruction to resume.
-- **Local logs.** Files in `~/Library/Logs/Tandem` can contain transcripts and action details. Use **Show Session Logs** to inspect them. Keep them private.
+Use an [OpenAI API key](https://platform.openai.com/api-keys) with access to `gpt-live-1.2` and `gpt-6.1-terra`. For live sessions, OpenAI bills your account for API usage.
 
-## Try it on your Mac
+### 1. Build and open Tandem
 
-Use macOS 14 or later, Swift 6 and the macOS SDK. You can build and test offline without an API key. Live sessions require an OpenAI API key with access to `gpt-live-1.2`. Clone outside an iCloud-synced folder to avoid signing errors.
+To install Tandem for the first time, paste these commands into Terminal and press Return.
 
 ```sh
-git clone https://github.com/kerryzl77/tandem-mac.git
-cd tandem-mac
-scripts/test-offline.zsh
-scripts/build-app.zsh release
+mkdir -p "$HOME/Developer" &&
+cd "$HOME/Developer" &&
+git clone https://github.com/kerryzl77/tandem-mac.git &&
+cd tandem-mac &&
+scripts/build-app.zsh release &&
 open build/Tandem.app
 ```
 
-1. In Welcome, grant Screen Recording and Accessibility. Allow Microphone for voice. Reopen the app if macOS asks. A rebuild can require granting access again.
-2. Paste your key in Welcome, click **Test key**, then **Use for this session** and **Done**. The temporary key clears when you quit. Keychain saving failed on the test Mac.
-3. Open a blank TextEdit document. Click the bubble or press **Control–Space**. At **Listening**, say “Make a packing list for three nights in San Francisco.” You can type the request instead, including on a Mac without a microphone.
-4. Add an item yourself. Then ask “What should I bring if it rains?” Tandem can recheck the document and continue from your edit.
+When the build finishes, the **Welcome to Tandem** window opens.
+
+### 2. Allow access
+
+Under **Mac permissions**, click **Open Settings** next to each permission you need.
+
+- **Microphone** lets you speak to Tandem. You can skip it if you prefer to type.
+- **Screen Recording** lets Tandem see your main display.
+- **Accessibility** lets Tandem click and type for you.
+
+Click **Allow** if prompted. If System Settings opens, turn on the switch next to Tandem.
+
+<p><img src="docs/setup/tandem-switch.png" width="465" alt="The Tandem switch is on in macOS Screen and System Audio Recording."></p>
+
+If prompted, reopen Tandem with `open ~/Developer/tandem-mac/build/Tandem.app` in Terminal. Check that each permission you enabled says **Allowed**.
+
+<p><img src="docs/setup/permissions.png" width="526" alt="The Mac permissions section of Welcome with all three rows marked Allowed."></p>
+
+### 3. Add your OpenAI API key
+
+Paste your key and click **Test key**. “Key accepted” means OpenAI recognizes the key. You’ll still need API credit and access to both models.
+
+<p><img src="docs/setup/key.png" width="526" alt="The blank key field, Test key and Save key buttons, and Use for this session below."></p>
+
+Choose one option, then click **Done**.
+
+- **Use for this session** keeps the key in memory until you quit Tandem.
+- **Save key** stores it in your Mac’s Keychain for future sessions.
+
+### 4. Start a session
+
+Close anything private on your main display. Open a blank TextEdit document there.
+
+- **Speak.** Click the purple bubble <img src="docs/setup/bubble.png" width="22" alt="Tandem">. Wait for “Speak or type a request.” Try the [dinner example](#tandem-for-mac).
+- **Type.** Right-click the bubble, turn off **Voice**, then click the bubble. You’ll get text replies only.
 
 ## Stay in control
 
-| Control | What happens |
-| --- | --- |
-| Move the pointer or type | Tandem yields. It can resume after you stop or ask what you want to do next. |
-| **Mute** | Silences your microphone. Screen sharing and spoken replies continue. Turn off **Voice** while idle for a text session. |
-| **Yes** or **No** | When Tandem detects a send, deletion or payment, audio pauses. Click or type your answer. **No** or a 60-second timeout blocks the action and keeps the session open. Trying again requires a new request and approval. |
-| **Stop**, **×**, **Esc twice** within one second or **⌘⇧.** | Ends the session and stops sharing. **×** also hides the panel. Use a local control for an immediate stop. A spoken instruction can take time to register. |
+Speak or type to change a request. Move the pointer or type in another app to take over. Tandem may resume on its own when you pause.
 
-Silence leaves a session open. Tandem can track several requests and watch for changes while you work. Check the screen after a reconnect or interruption. Tandem can misread a page, miss a sensitive action or report completion too early. Stay present and verify the target before approving.
+- Click the **microphone** to mute yourself. Screen sharing and spoken replies continue.
+- Click the **square stop button** or press **Esc** twice within one second to end the session. If you leave it running, screen sharing continues and you may still be charged.
 
-## Inside the app
+### When does Tandem ask for approval?
 
-The Swift package includes [the interface](Sources/TandemApp), [session control](Sources/TandemSession), [memory](Sources/TandemMemory), [screen capture](Sources/TandemCapture), [live model transport](Sources/TandemLive) and [input execution](Sources/TandemInput). The WebRTC framework is bundled for offline builds. The release build excludes the evaluation runner. Development utilities can operate the real desktop and incur charges.
+**A countdown means Tandem will send the message automatically.**
 
-Tandem is an independent project with no affiliation with OpenAI.
+<p><img src="docs/setup/countdown.png" width="248" alt="Send to Robin with three seconds left. Tab to send, Esc cancels."></p>
+
+Check the recipient and draft in the chat. The timer usually runs for five seconds and can last up to ten. Press **Tab** to send early or **Esc** to cancel. With the mic on, speech or a loud sound can cancel the send.
+
+Tandem can skip the timer if you ask in writing and include the exact recipient and message.
+
+**A Yes/No prompt means Tandem needs your approval.**
+
+<p><img src="docs/setup/approval.png" width="364" alt="Tandem asks whether to click Delete in Notes. Yes and No expire after 15 seconds."></p>
+
+For actions like deleting a note, click **Yes** to approve or **No** to decline. You can also type your answer and press Return. Voice and Tab can’t approve it. If you don’t answer within 15 seconds, Tandem skips the action.
+
+## Privacy
+
+- **API key.** A temporary key lasts until you quit Tandem. If you save it, it goes into your Mac’s Keychain.
+- **Saved notes.** Right-click the bubble and open **Memory** to review or delete notes and task summaries. Tandem saves them on your Mac by default. You can turn this off in the same menu.
+- **Session history.** Choose **Show Session Logs** to open the folder on your Mac. Each session has a JSONL file that can include transcripts, actions and copies of notes. Deleting notes leaves these files intact.
+
+During a session, Tandem sends your main screen, requests and action results to OpenAI. It includes recent notes when memory is on and audio when the mic is on.
+
+## For developers
+
+Explore the [Swift source](Sources/TandemApp) or run `scripts/test-offline.zsh` to test it without an API key.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

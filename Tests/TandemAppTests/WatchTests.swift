@@ -306,6 +306,75 @@ func inputWhileOnlyWatching(kind: String, trigger: String) async throws {
     #expect(!d.peer.rows.contains { $0["takeover"] != nil })
 }
 
+// Tandem 10, case 06: the user corrects a draft while the Yes or No for it is open. Typing
+// anything but Yes denies the action. The words used to be taken as that answer and dropped, so
+// the correction never reached the model. Now they deny the action and then go on as the next
+// request. Nothing runs on them: the corrected action gets a review of its own. A plain No is
+// only an answer.
+@MainActor @Test(arguments:["correction","no"]) func wordsTypedAtAReviewAreNotLost(typed: String) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    try await d.watch()
+    try await d.block("approval")
+    let correction = "Actually make that strictly under $20, then send it."
+    let before = d.peer.creates
+    func heard() -> Bool {
+        d.peer.sent.contains { String(describing:$0).contains("strictly under $20") }
+    }
+    d.app.bubble.enter(typed == "no" ? "No" : correction)
+    await d.wait { !d.app.decision.pending && (typed == "no" || heard()) }
+    await d.settle()
+    #expect(!d.app.decision.pending && d.typed.isEmpty && d.prompts == 1)
+    #expect(d.peer.rows.contains { $0["type"] as? String == "decision" && $0["allowed"] as? Bool == false })
+    guard typed == "correction" else {
+        #expect(!heard() && d.brain.refusedCurrent)
+        return
+    }
+    #expect(heard() && d.peer.creates > before && !d.brain.refusedCurrent && !d.loop.denialStanding)
+    // The words arrive with a new screenshot and the earlier request beside them.
+    await d.wait { d.peer.rows.contains { $0["takeover"] != nil } }
+    await d.settle()
+    let note = try #require(d.peer.rows.compactMap { $0["takeover"] as? Object }.last)
+    #expect(note["current_request"] as? String == correction)
+    // The reply to the declined result was cancelled by the new words. The service closes it first.
+    d.reply()
+    d.emit(["type":"response.completed"])
+    await d.settle()
+    // The corrected send is shown for review again, and only a Yes runs it.
+    await d.call("act",["needs_confirmation":true,"frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"CORRECTED"]]])
+    await d.wait { d.app.decision.pending }
+    try #require(d.app.decision.pending && d.prompts == 2 && d.typed.isEmpty)
+    d.app.bubble.choose(true)
+    await d.wait { d.typed == ["CORRECTED"] }
+    #expect(d.typed == ["CORRECTED"])
+}
+
+// Astra's race: the user types a correction at a review and Stop lands before the words go on.
+// Stopped at once, the copy kept for the review stayed behind and could reach the next session's
+// first declined review. Stopped just after the denial, the words arrived late and were queued
+// to open a new session. After Stop or a detach they are gone: nothing is sent, queued or kept.
+@MainActor @Test(arguments:["stop","detach"],["atOnce","afterTheDenial"])
+func wordsTypedAtAReviewEndWithStop(end: String, when: String) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    try await d.watch()
+    try await d.block("approval")
+    let sent = d.peer.sent.count
+    func decided() -> Bool { d.peer.rows.contains { $0["type"] as? String == "decision" } }
+    d.app.bubble.enter("Actually make that strictly under $20, then send it.")
+    if when == "afterTheDenial" {
+        // One step at a time, so Stop lands before the words that were set aside go on.
+        for _ in 0..<5000 where !decided() { await Task.yield() }
+        try #require(decided())
+    }
+    if end == "stop" { d.app.stop() } else { d.app.detach() }
+    await d.settle()
+    await d.settle()
+    #expect(!d.app.decision.pending && !d.app.busy && d.typed.isEmpty)
+    #expect(d.app.pendingStart == nil && d.app.afterReview == nil)
+    #expect(!d.peer.sent[sent...].contains { String(describing:$0).contains("strictly under $20") })
+}
+
 // Several changes, the last of which removes the signal again. B ends first. Then one check on
 // a new frame finds nothing and leaves the watch open. Sixty still samples start no other.
 @MainActor @Test(arguments:["takeover","approval"])
@@ -330,12 +399,13 @@ func changesWhileBlockedGetOneCheckAfterwards(gate: String) async throws {
     // The model gets the condition and the new frame. Nothing tells it that a change was kept.
     let texts = d.peer.sent[sent...].compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }
         .flatMap { $0 }.compactMap { $0["text"] as? String }
-    #expect(texts.contains { $0.contains("Condition: READY appears") && $0.contains("Verify each condition on this screenshot") })
+    #expect(texts.contains { $0.contains("Condition: READY appears") && $0.contains("Check the destination on a fresh screen") && $0.contains("Continue unfinished steps within the original goal") })
     #expect(texts.contains { $0.contains("f_\(asked + 1)") } && !texts.contains { $0.contains("f_\(asked)\"") })
     // An action on the frame from before the check is refused.
     await d.call("act",["frame_id":"f_\(asked)","commands":[["do":"type","text":"STALE"]]])
     await d.call("tasks",["op":"wait","id":"t1","condition":"READY appears"])
     await d.answer("Not there yet.")
+    #expect(d.panel.contains("B is finished."))
     await d.sample(3,times:60)
     #expect(d.wakes == 1 && d.typed.isEmpty && d.state == [.waiting])
     // The watch still works: the next change gets its own check, and FINISH is written once.
@@ -343,7 +413,8 @@ func changesWhileBlockedGetOneCheckAfterwards(gate: String) async throws {
     try #require(d.wakes == 2 && d.brain.hostTurn)
     await d.call("act",["frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"FINISH"]]])
     await d.call("tasks",["op":"done","id":"t1","result":"FINISH written"])
-    await d.answer("Finished.")
+    await d.answer("Finished. The result is **ready**.")
+    #expect(d.panel.contains("Finished. The result is ready."))
     await d.sample(4,times:60)
     #expect(d.wakes == 2 && d.typed == ["FINISH"] && d.state == [.done])
 }
@@ -833,7 +904,8 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
     try await d.check()
     await d.call("act",["needs_confirmation":true,"frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"SENT"]]])
     try #require(d.app.decision.pending)
-    d.clock.advance(.seconds(20))
+    // Past the watch's 10 s deadline, inside the 15 s explicit review.
+    d.clock.advance(.seconds(12))
     await d.settle()
     try #require(d.app.decision.pending)
     d.app.bubble.choose(true)

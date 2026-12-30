@@ -11,6 +11,7 @@ public enum SessionIssue: String, Error, CustomStringConvertible {
     case displayChanged = "Display layout changed"
     case recheck = "Couldn’t check the desktop"
     case credential = "An API key is needed."
+    case quota = "API quota exhausted"
     case limited = "Request rate limited"
     case toolLimit = "Tool limit reached"
     case requestTooLong = "That request is too long to send in one piece"

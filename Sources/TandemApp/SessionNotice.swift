@@ -1,8 +1,11 @@
+import Foundation
 import TandemCapture
 import TandemCore
+import TandemLive
 import TandemInput
 
 enum SessionNotice {
+    private static let unfinished = "Tandem couldn’t finish. Try again after checking the last result."
     private static let connection = "Tandem couldn’t finish. Try again after checking your connection."
     private static let disabledTap = "Input monitoring stopped or timed out. Check Input Monitoring in Privacy & Security and reopen Tandem."
     private static let control = "Tandem can’t control the Mac. Check Accessibility in Welcome and reopen Tandem."
@@ -27,7 +30,7 @@ enum SessionNotice {
         case "User input or stop", "Interrupted by user input", "INTERRUPTED": return takeover
         case "Release failed": return "A key or button may still be down. Release it and reopen Tandem."
         case "Input tap disabled": return disabledTap
-        default: return connection
+        default: return unfinished
         }
     }
 
@@ -40,6 +43,10 @@ enum SessionNotice {
     }
 
     static func failure(_ error: Error) -> String {
+        if error is Vault.Status { return "Keychain didn't unlock. Start again to use the saved key." }
+        if BackendHistory.exhausted(error) || error is BackendHistory.Rollover {
+            return "Session history filled up. I couldn’t resume. Check the last result before retrying."
+        }
         if let issue = error as? SessionIssue {
             switch issue {
             case .captureStart:
@@ -47,7 +54,7 @@ enum SessionNotice {
             case .screenPermission:
                 return "Screen Recording is off. Allow it in Welcome and reopen Tandem."
             case .microphonePermission:
-                return "The microphone is off. Allow Microphone in Welcome or turn Voice off."
+                return "Microphone access is off. Type a request or allow Microphone in Welcome."
             case .microphoneMissing:
                 return "No microphone is connected. Connect one and try again, or type a request."
             case .oversized:
@@ -60,6 +67,7 @@ enum SessionNotice {
                 return "Tandem couldn’t recheck your work. Check the result and start again."
             case .displayChanged: return changed
             case .credential: return key
+            case .quota: return "OpenAI API credits or quota ran out. Check billing and the last result before restarting."
             case .limited: return "OpenAI is limiting requests. Check your usage and try again later."
             case .toolLimit: return limit
             case .requestTooLong: return "That request is too long to send in one piece. Shorten it or send it in parts."
@@ -77,9 +85,12 @@ enum SessionNotice {
         case InputFailure.protectedField: return "Typing is protected. Leave the password field and try again."
         case InputFailure.stale: return changed
         case InputFailure.interrupted: return takeover
+        case let network as URLError where [.notConnectedToInternet, .networkConnectionLost,
+                .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code):
+            return connection
         case is Vault.Status: return key
         case is CaptureFailure: return "Tandem couldn’t prepare the screen image. Reopen Tandem and try again."
-        default: return connection
+        default: return unfinished
         }
     }
 }

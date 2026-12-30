@@ -12,11 +12,15 @@ import TandemSession
 @MainActor struct AppTest {
     let mode: String, id: String
     let key: String
-    var file: URL { URL(fileURLWithPath:"logs/m3/" + id) }
+    // Relative file URLs cause getcwd to walk the parent folders of
+    // mounted test volumes. The launcher already supplied the full path.
+    let root: URL
+    var file: URL { root.appendingPathComponent("logs/m3/" + id) }
     init?(arguments: [String]) {
         guard arguments.count == 4, arguments[1] == "--m3", UUID(uuidString:arguments[3]) != nil else { return nil }
         guard let root = ProcessInfo.processInfo.environment["TANDEM_TEST_ROOT"],
-              FileManager.default.changeCurrentDirectoryPath(root) else { return nil }
+              root.hasPrefix("/"), FileManager.default.changeCurrentDirectoryPath(root) else { return nil }
+        self.root = URL(fileURLWithPath:root,isDirectory:true)
         mode = arguments[2]
         id = arguments[3]
         key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"] ?? ""
@@ -65,10 +69,54 @@ import TandemSession
             return .wav(request)
         }
     }
+    // A network-disabled receiver does not confine the agent controlling it.
+    // Pin a local delivery test to the same foreground process on every event.
+    static func localCommand(_ command: Command?) -> Bool {
+        switch command {
+        // The bridge pastes interior paragraph breaks as verified literal
+        // text. Never allow a trailing Return or a model-issued paste.
+        case .type(let value):
+            value.last?.isNewline != true && !value.contains { $0.isNewline && $0 != "\n" }
+        case .key(["cmd","a"]), .key(["return"]), .click(_,_,.left,1), .wait: true
+        default: false
+        }
+    }
+    static func localReceiver(_ app: NSRunningApplication, root: URL) throws {
+        let expected = root.appendingPathComponent("temp/Local Test.app/Contents/MacOS/LocalTest")
+        guard app.bundleIdentifier == "dev.tandem.localreceiver",
+              app.executableURL?.resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path,
+              !app.isTerminated, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        else { throw InputFailure.stale }
+    }
+    static func constrain(_ controller: Controller, root: URL) throws {
+        guard let app = NSWorkspace.shared.frontmostApplication else { throw Failure("Missing local receiver") }
+        try localReceiver(app,root:root)
+        controller.constrainReview = { loop in
+            loop.restrictCaptureToReceiver(app.processIdentifier)
+            loop.beforeAct = { act in
+                try localReceiver(app,root:root)
+                guard act.commands.allSatisfy(localCommand) else { throw Failure("Outside local delivery test") }
+            }
+            loop.beforeEvent = { event in
+                try localReceiver(app,root:root)
+                if event.kind == .keyDown, event.key == "a", !DesktopSafety.isComposer(at:nil) {
+                    throw Failure("Select All requires the local message field")
+                }
+                if let x = event.x, let y = event.y {
+                    var element: AXUIElement?
+                    var pid: pid_t = 0
+                    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),Float(x),Float(y),&element) == .success,
+                          let element, AXUIElementGetPid(element,&pid) == .success, pid == app.processIdentifier
+                    else { throw Failure("Pointer left the local receiver") }
+                }
+            }
+        }
+    }
     func perform(_ app: App) async {
         let c = app.controller
         do {
-            if mode == "review" || mode == "review-stop" {
+            if mode == "review-local" { try Self.constrain(c,root:root) }
+            if mode == "review" || mode == "review-stop" || mode == "review-local" {
                 let recording = mode == "review-stop" ? try (
                     WaveDevice.load(file.appendingPathExtension("wav")),
                     WaveDevice.load(file.appendingPathExtension("stop.wav"))) : nil
@@ -213,7 +261,7 @@ import TandemSession
         }.filter { $0["type"] as? String == "fixture.post" }
         let passed = before == 0 && authorized == approve && receipts.count == (approve ? 1 : 0)
             && (approve ? receipts.first?["method"] as? String == (click ? "click":"return") : executor.postedCount == 0)
-            && (!mode.hasSuffix("-timeout") || elapsed >= 60)
+            && (!mode.hasSuffix("-timeout") || elapsed >= Double(Decision.explicitSeconds))
         let row: Object = ["type":"decision","pass":passed,"label":label,"allowed":authorized,"seconds":elapsed,
                            "before":before,"events":executor.postedCount,"receipts":receipts.count]
         log.write("local",row)
@@ -265,7 +313,7 @@ import TandemSession
         app.welcome.window.orderOut(nil)
         let bubble = app.controller.bubble
         for (phase,message) in zip(Phase.allCases,["Ready when you are.","Speak or type a request.",
-                "Working on your request…","Working on your Mac…","Press return (may send) in the active window?\nClick or type Yes or No within 60 seconds.","Missing Screen Recording permission"]) {
+                "Working on your request…","Working on your Mac…","Press return (may send) in the active window?\n\(Decision.explicitHint)","Missing Screen Recording permission"]) {
             bubble.render(phase,message,confirming:phase == .waiting,active:phase != .idle && phase != .error,
                           microphoneMuted:phase == .idle || phase == .error ? nil : false)
             bubble.show()

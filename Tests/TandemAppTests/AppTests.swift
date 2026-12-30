@@ -63,7 +63,10 @@ import TandemInput
     }
     let expiry = Task { await decision.ask() }
     while !decision.pending { await Task.yield() }
-    clock.advance(.seconds(60))
+    clock.advance(.seconds(14))
+    await Task.yield()
+    #expect(decision.pending)
+    clock.advance(.seconds(1))
     let expired = await expiry.value
     #expect(!expired && !decision.pending)
     let waiting = Task { await decision.ask() }
@@ -140,7 +143,7 @@ import TandemInput
             let result = Task { await decision.ask() }
             while !decision.pending { await Task.yield() }
             if typed { decision.respond(answer ? "yes" : "no") }
-            else { decision.resolve(answer) }
+            else { decision.resolve(answer,source:.button) }
             #expect(await result.value == answer)
         }
     }
@@ -168,7 +171,8 @@ import TandemInput
     let output = try #require(outputs.first)
     #expect(output.string.contains("Unmute"))
     #expect(output.string.contains("Screen sharing continues"))
-    #expect(mute.fittingSize.width <= mute.frame.width)
+    #expect(mute.imagePosition == .imageOnly)
+    #expect(try #require(mute.image).size.width <= mute.frame.width)
     #expect(panel.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Mic muted" })
     for other in buttons where other !== mute && !other.isHidden {
         #expect(!other.frame.intersects(mute.frame))

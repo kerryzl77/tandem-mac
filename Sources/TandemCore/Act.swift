@@ -4,17 +4,72 @@ import TandemInput
 public struct Act: Decodable, Sendable {
     package static let returnRule = "Only waits may follow the return key or typed text containing a line break. Send later commands in a separate act using the new frame."
 
+    // One mutually exclusive review classification. Older callers used
+    // needs_confirmation for every submission, even routine messages.
+    package enum ReviewMode: String, Sendable { case routine_send, explicit, unclassified }
+    // Terra describes what the current user requested. The session checks
+    // the evidence against the current input and the executor's readback.
+    package struct SendIntent: Decodable, Sendable {
+        package enum Kind: String, Decodable, Sendable, CaseIterable {
+            case message, assistant, answer, repeatSend = "repeat", attachment, edit, clarify
+        }
+        package enum Authority: String, Decodable, Sendable, CaseIterable { case ordinary, conflict, consequential, unclear }
+        package let authority: Authority
+        package let kind: Kind
+        package let recipient: String
+        package let window_only: Bool
+        package let action: String?
+        package let body: String?
+        package let skip_wait: String?
+    }
+    package let send: SendIntent?
+    package let review: ReviewMode?
+    package let reviewSeconds: Int?
     public let frame_id: String
     public let commands: [Command?]
+    // A review can bind only to a draft that already exists. Ignore a
+    // trailing wait, but never let a type + submit pair skip the readback.
+    package var combinesDraftAndSubmit: Bool {
+        var typed = false
+        for command in commands {
+            switch command {
+            case .type: typed = true
+            case .key(let keys) where keys.last == "return" && typed: return true
+            case .click where typed: return true
+            default: continue
+            }
+        }
+        return false
+    }
+
+    package var multipleClicks: Bool {
+        commands.filter { if case .click = $0 { return true }; return false }.count > 1
+    }
 
     public init(frameID: String, commands: [Command?]) {
+        self.send = nil
+        self.review = nil
+        self.reviewSeconds = nil
         self.frame_id = frameID
         self.commands = commands
     }
 
-    private enum Field: CodingKey { case frame_id, commands }
+    private enum Field: CodingKey { case frame_id, commands, review, review_seconds, send, routine_send, needs_confirmation }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Field.self)
+        if c.contains(.review) {
+            let kind = try? c.decode(String.self, forKey:.review)
+            review = kind == "routine_send" && !c.contains(.needs_confirmation) && !c.contains(.routine_send)
+                ? .routine_send : .explicit
+        } else if c.contains(.routine_send) {
+            let asked = (try? c.decode(Bool.self,forKey:.needs_confirmation)) == true
+            review = (try? c.decode(Bool.self,forKey:.routine_send)) == true ? .routine_send : (asked ? .explicit : nil)
+        } else {
+            review = (try? c.decode(Bool.self,forKey:.needs_confirmation)) == true ? .unclassified : nil
+        }
+        send = try? c.decode(SendIntent.self,forKey:.send)
+        let duration = try? c.decode(Int.self,forKey:.review_seconds)
+        reviewSeconds = review == .routine_send ? duration : nil
         frame_id = (try? c.decode(String.self, forKey: .frame_id)) ?? ""
         var list = try c.nestedUnkeyedContainer(forKey: .commands)
         var parsed: [Command?] = []

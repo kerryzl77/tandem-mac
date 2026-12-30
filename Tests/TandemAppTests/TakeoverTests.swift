@@ -9,6 +9,20 @@ import TandemCore
 @testable import TandemSession
 @testable import TandemApp
 
+@MainActor @Test func sessionBillingNoticeDistinguishesExhaustionFromThrottling() throws {
+    let message = "You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/."
+    for detail: Object in [["message":message], ["code":"insufficient_quota"], ["type":"insufficient_quota"]] {
+        let issue = try #require(TandemLive.Session.httpIssue(status:429, error:detail))
+        let notice = SessionNotice.failure(issue)
+        #expect(notice.contains("billing"))
+        #expect(!notice.contains("https://"))
+        #expect(TandemLive.Session.httpIssue(status:401, error:detail) == .credential)
+        #expect(TandemLive.Session.httpIssue(status:500, error:detail) == nil)
+    }
+    #expect(TandemLive.Session.httpIssue(status:429, error:["code":"rate_limit_exceeded"]) == .limited)
+    #expect(TandemLive.Session.httpIssue(status:429, error:nil) == .limited)
+}
+
 @MainActor private final class OfflineDesktop: Brain, SessionLog, EventPoster {
     let (events, stream) = AsyncStream<Data>.makeStream()
     var rows = [Object]()
@@ -79,6 +93,9 @@ import TandemCore
     for _ in 0..<5000 where fake.captures < 3 { await Task.yield() }
     #expect(fake.captures == 3 && loop.microphoneMuted)
     loop.onAnswer?("Already complete")
+    loop.onAnswer?("")
+    let details = app.bubble.views[1].subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTextView }
+    #expect(details.contains { $0.string == "Already complete" })
     #expect(!mic.isHidden && mic.isEnabled && mic.title == "Unmute")
     app.bubble.toggleMic()
     #expect(!loop.microphoneMuted && mic.title == "Mute")
@@ -876,7 +893,7 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     #expect(desk.app.busy == (route == "mute"))
     if route == "mute" {
         #expect(desk.loop.microphoneMuted)
-        #expect(panelText(desk.app).contains("You spoke, so I paused"))
+        #expect(panelText(desk.app).contains("Mic muted. Type to continue."))
         desk.clock.advance(.seconds(60))
         await desk.until { desk.loop.onStandby }
         #expect(desk.loop.onStandby)
@@ -1069,7 +1086,23 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     }
 }
 
-// No, or no answer in 60 seconds, denies the effect. The session stays open.
+@MainActor @Test func manualReviewTabDoesNotApproveOrPause() async throws {
+    let d = SpeechDesk()
+    defer { d.finish() }
+    d.loop.onReady?()
+    await d.drain()
+    let asking = Task { await d.app.confirm("Approve Send?") }
+    await d.until { d.app.decision.pending }
+    let tab = try #require(Keys.codes["tab"])
+    #expect(d.app.handle(.init(kind:.keyDown,keyCode:tab,time:1)))
+    #expect(d.app.handle(.init(kind:.keyUp,keyCode:tab,time:1.1)))
+    #expect(d.app.decision.pending)
+    d.app.bubble.choose(false)
+    #expect(await asking.value == false)
+    #expect(!d.app.handle(.init(kind:.keyDown,keyCode:tab,time:2)))
+}
+
+// No, or no answer before expiry, denies the effect. The session stays open.
 @MainActor @Test(arguments:["no","timeout","escape"]) func declinedApprovalKeepsTheSessionOpen(route: String) async throws {
     let d = SpeechDesk()
     defer { d.finish() }
@@ -1081,11 +1114,12 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     case "no": d.app.bubble.choose(false)
     case "escape": _ = d.app.handle(.init(kind:.keyDown,keyCode:53,time:1))
     default:
-        await d.until { d.clock.waiting(in:.seconds(60)) }
-        d.clock.advance(.seconds(60))
+        await d.until { d.clock.waiting(in:.seconds(15)) }
+        d.clock.advance(.seconds(15))
     }
     #expect(await asking.value == false)
-    #expect(d.app.busy && panelText(d.app).contains("Declined"))
+    #expect(d.app.busy && panelText(d.app).contains(route == "timeout" ? "Review expired" : "Declined"))
+    #expect(d.app.decision.expired == (route == "timeout"))
     #expect(!d.fake.rows.contains { $0["type"] as? String == "stop" })
     // The next typed request is taken in the same session.
     d.app.bubble.send("Something else")
@@ -1213,6 +1247,18 @@ extension QuietTiming { static let earlier = QuietTiming(pointer:.milliseconds(1
     #expect(Controller.memoryOn(saved))
     saved.set(false,forKey:"memory")
     #expect(!Controller.memoryOn(saved))
+}
+
+@Test func recoveryAdviceRequiresEvidenceOfNetworkFailure() {
+    let privateDetail = "Private diagnostic text"
+    for notice in [SessionNotice.stop(privateDetail),SessionNotice.failure(Failure(privateDetail))] {
+        #expect(!notice.contains(privateDetail))
+        #expect(!notice.contains("connection"))
+        #expect(notice.contains("result"))
+    }
+    #expect(SessionNotice.failure(URLError(.notConnectedToInternet)).contains("connection"))
+    #expect(SessionNotice.failure(URLError(.badURL)).contains("result"))
+    #expect(SessionNotice.failure(InputFailure.stale).contains("screen changed"))
 }
 
 // After Stop the composer says what works now: typing, or the mic.

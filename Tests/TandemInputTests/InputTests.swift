@@ -515,3 +515,203 @@ private final class Rig {
     #expect(document == "1\n2\n3\n4\nx\n" + suffix)
     #expect(r.input.heldCount == 0)
 }
+
+@Test @MainActor func independentClicksShareOneFrameAndRecheckEveryTarget() async {
+    for scenario in ["ok","moved","send","lateSend","window","focus","missing","old","duplicate","mixed","approved","takeover"] {
+        let sink = Sink(), app: pid_t = 17
+        let input = TandemInput.Executor(testSink:sink)
+        func committed() -> Bool { sink.log.contains { $0.kind == .mouseUp } }
+        let bridge = ToolBridge(executor:input,layout:{[screen]},
+            front:{ scenario == "focus" && committed() ? 22 : app },appName:{"Shop"},
+            targetAt:{ point in
+                if scenario == "missing" { return nil }
+                let changed = scenario == "moved" && committed()
+                return ClickTarget(app:"Shop",window:"Stock",role:"AXButton",
+                                   label:changed ? "Next" : "+",windowID:scenario == "window" && point.x > -250 ? 2 : 1)
+            },sendLike:{ point in
+                point.x > -250 && (scenario == "send" || (scenario == "lateSend" && committed()))
+            },validate:{ event in
+                if scenario == "takeover" && committed() { input.cancelBatch() }
+            })
+        bridge.record(id:"f",mapping:mapping)
+        if scenario == "old" { bridge.record(id:"new",mapping:mapping) }
+        let second = Command.click(x:540,y:300,button:.left,count:1)
+        let third = Command.click(x:580,y:300,button:.left,count:1)
+        let act = Act(frameID:"f",commands:[click,scenario == "duplicate" ? click : second,scenario == "mixed" ? .type("x") : third])
+        let result = await bridge.run(act,confirmed:scenario == "approved")
+        let downs = sink.log.filter { $0.kind == .mouseDown }.count
+        switch scenario {
+        case "ok": #expect(result.results == [.ok,.ok,.ok] && downs == 3)
+        case "moved","lateSend","focus":
+            #expect(result.results == [.ok,.stale,.stale] && downs == 1)
+        case "takeover": #expect(downs == 1 && result.results.last == .interrupted)
+        default: #expect(downs == 0 && !result.results.contains(.ok))
+        }
+    }
+}
+
+@Test func sendReviewChecksTheFullGroupEvenOnCrowdedWindows() {
+    func eligible(_ last: String, label: String = "") -> Bool {
+        DesktopSafety.unambiguous(Array(0...127), field:1, button:2,
+            role:{ $0 == 127 ? last : "AXStaticText" }, label:{ _ in label })
+    }
+    #expect(eligible("AXStaticText"))
+    #expect(eligible("AXButton",label:"Add"))
+    #expect(!eligible("AXTextField"))
+    #expect(!eligible("AXButton",label:"Send message"))
+    #expect(!eligible(""))
+}
+
+@Test @MainActor func launchResultIdentifiesTheActualHostOnlyWhileItIsInFront() {
+    func note(_ front: pid_t?, _ display: String = "ChatGPT") -> String? {
+        ToolBridge.launchNote(requested:"Codex",displayName:display,bundleID:"com.openai.codex",
+                              opened:42,front:front)
+    }
+    #expect(note(42) == #"Opened "Codex". The same app is in front as "ChatGPT" (com.openai.codex)."#)
+    #expect(note(42,"codex") == nil)
+    #expect(note(43) == nil)
+    #expect(note(nil) == nil)
+}
+
+@Test @MainActor func expandedPanelCannotInvalidateUnchangedSend() async {
+    let sink = Sink()
+    var covered = false
+    let bridge = ToolBridge(executor:TandemInput.Executor(testSink:sink),layout:{ [screen] },front:{11},
+        targetAt:{ _ in ClickTarget(app:covered ? "Panel" : "Mail",window:"Draft",role:"AXButton",
+            label:covered ? "Close" : "Send",windowID:covered ? 9 : 4) })
+    bridge.record(id:"f",mapping:mapping)
+    bridge.clearPointer = { _ in defer { covered = false }; return covered }
+    let act = Act(frameID:"f",commands:[click])
+    var prompts = 0
+    let decision = await bridge.approve(act) { _ in
+        prompts += 1
+        covered = true
+        return true
+    }
+    #expect(decision && !covered && prompts == 1 && sink.log.isEmpty)
+}
+
+@Test func sendButtonMayHaveAnAccessibilityWrapper() {
+    // AppKit's accessibilityChildren lists the button cell. Hit testing
+    // returns its AXButton and reports the editor group as its parent.
+    func eligible(_ controls:[Int]) -> Bool {
+        let roles = [1:"AXTextArea",2:"AXUnknown",3:"AXButton",4:"AXTextField",5:"AXButton"]
+        let visible = DesktopSafety.composerControls([1,2],role:{ roles[$0]! },children:{ $0 == 2 ? controls : [] })
+        return DesktopSafety.unambiguous(visible,field:1,button:3,role:{roles[$0]!},label:{_ in "Send"})
+    }
+    #expect(eligible([3]))
+    #expect(!eligible([]))
+    #expect(!eligible([3,4]))
+    #expect(!eligible([3,5]))
+}
+
+@Test func formButtonsThatPublishMessagesRequireReview() {
+    for label in ["Post", "Publish now", "Reply", "Comment", "Queue", "Steer", "发送", "发布", "评论", "回复"] {
+        #expect(DesktopSafety.sendLikeLabel(label))
+    }
+    #expect(!DesktopSafety.sendLikeLabel("Record"))
+}
+
+@Test @MainActor func editThenFocusNextFieldInOneFrame() async throws {
+    let scenarios = ["ok","wrongFocus","moved","wrongValue","send","lateSend","uncertain"]
+    for button in [false,true] {
+        for scenario in scenarios + (button ? ["composer","lateEdit","submit","steer"] : []) {
+            try await checkFormEdit(button:button, scenario:scenario)
+        }
+    }
+}
+
+@MainActor private func checkFormEdit(button:Bool, scenario:String) async throws {
+    let sink = Sink()
+    let input = TandemInput.Executor(testSink:sink)
+    func second(_ point:CGPoint) -> Bool { point.x > -250 }
+    let bridge = ToolBridge(executor:input,layout:{[screen]},front:{17},appName:{"Form"},
+        targetAt:{ point in
+            let changed = scenario == "moved" && sink.log.contains { $0.kind == .keyDown }
+            let label = ["submit":"Submit","steer":"Steer"][scenario] ?? "Pickup"
+            return ClickTarget(app:"Form",window:"Plan",
+                role:button && second(point) ? "AXButton" : "AXTextField",
+                label:second(point) ? (changed ? "New" : label) : "Tray",windowID:1)
+        },messageField:{ _ in scenario == "composer" },focus:{ ("AXTextField",scenario == "wrongFocus" ? "Other" : "Tray","Plan") },
+        sendLike:{ point in second(point) && (scenario == "send" || (scenario == "lateSend" && sink.log.contains { $0.kind == .keyDown })) })
+    var reads = 0
+    if scenario != "uncertain" {
+        bridge.insertionCheck = { text in {
+            reads += 1
+            return text == "1234" && scenario != "wrongValue" && (scenario != "lateEdit" || reads == 1)
+        } }
+    }
+    bridge.record(id:"form",mapping:mapping)
+    let result = await bridge.run(Act(frameID:"form",commands:[click,.type("1234"),.click(x:540,y:300,button:.left,count:1)]))
+    let clicks = sink.log.filter { $0.kind == .mouseDown }.count
+    switch scenario {
+    case "ok": #expect(result.results == [.ok,.ok,.ok] && clicks == 2)
+    case "wrongFocus","uncertain":
+        #expect(clicks == 1 && !sink.log.contains { $0.kind == .keyDown })
+    case "moved","wrongValue","lateSend","lateEdit":
+        #expect(clicks == 1 && sink.log.contains { $0.kind == .keyDown } && result.results.last != .ok)
+    default: #expect(sink.log.isEmpty)
+    }
+}
+
+@Test func blankCodexComposerReplacesItsAccessibilityPlaceholder() throws {
+    let text = String(repeating:"x",count:1391) + "\n\n" + String(repeating:"é",count:779)
+    let first = NSRange(location:0,length:0)
+    for initial in ["", "\n", "\u{a0}"] {
+        let plan = try #require(DesktopSafety.plannedEdit(initial,selection:first,text:text,codex:true))
+        #expect(plan.expected.count == 2172)
+        #expect(plan.expected == text)
+        #expect(plan.replacesAll)
+    }
+    for initial in ["x", " x", "\n\n", "🐛", "keep\n"] {
+        let plan = try #require(DesktopSafety.plannedEdit(initial,selection:first,text:text,codex:true))
+        #expect(plan.expected == text + initial)
+        #expect(!plan.replacesAll)
+    }
+    #expect(DesktopSafety.plannedEdit("\n",selection:first,text:text,codex:false)?.expected == text + "\n")
+    #expect(DesktopSafety.plannedEdit("\n",selection:NSRange(location:1,length:0),text:text,codex:true)?.expected == "\n" + text)
+}
+
+@Test func nestedAssistantToolbarRequiresOneLocalEditorAndOneSubmit() {
+    let roles = [0:"AXWebArea",1:"AXGroup",2:"AXGroup",3:"AXTextArea",4:"AXGroup",5:"AXButton",
+                 6:"AXTextArea",7:"AXButton",8:"AXToolbar"]
+    func button(_ extras:[Int], outer:Bool = false) -> Int? {
+        let tree = [0:[1,4],1:outer ? [2] : [2,4],2:[3],4:[8],8:[5]+extras]
+        return DesktopSafety.submissionControl(field:3,parent:{ [3:2,2:1,1:0][$0] },
+            children:{ tree[$0] ?? [] },role:{ roles[$0]! },action:{ _ in "Send" })?.0
+    }
+    #expect(button([]) == 5)
+    #expect(button([6]) == nil)
+    #expect(button([7]) == nil)
+    #expect(button([],outer:true) == nil)
+}
+
+@Test func electronHitMustResolveToTheReviewedButton() {
+    func matches(_ samples:[Int]) -> Bool {
+        var hits = samples.makeIterator()
+        return DesktopSafety.hitsButton(2,hit:{ hits.next() },
+            parent:{ [2:1,3:2,4:1][$0] },
+            role:{ [1:"AXGroup",2:"AXButton",3:"AXImage",4:"AXButton"][$0] ?? "" })
+    }
+    #expect(matches([1,3]))
+    #expect(matches([2]))
+    #expect(!matches([1,1]))
+    #expect(!matches([4,3]))
+    #expect(!matches([1,4]))
+    #expect(!matches([]))
+}
+
+@Test func wholeEditorRangeUsesUTF16() {
+    let short = "Compare 🫐", full = short + "\n\n1. https://example.test/item\n\n2. $26,166"
+    let count = full.utf16.count
+    for value in [nil,short] {
+        #expect(DesktopSafety.editorText(value:value,count:count) { $0 == count ? full : nil } == full)
+        #expect(DesktopSafety.editorText(value:value,count:count) { _ in short } == nil)
+        #expect(DesktopSafety.editorText(value:value,count:count) { _ in nil } == nil)
+    }
+    #expect(DesktopSafety.editorText(value:full,count:0) { _ in full } == nil)
+    #expect(DesktopSafety.editorText(value:full,count:short.utf16.count) { _ in short } == short)
+    #expect(DesktopSafety.editorText(value:full,count:short.utf16.count) { _ in full } == nil)
+    #expect(DesktopSafety.editorText(value:full,count:count) { _ in short } == full)
+    #expect(DesktopSafety.editorText(value:short,count:nil) { _ in full } == short)
+}

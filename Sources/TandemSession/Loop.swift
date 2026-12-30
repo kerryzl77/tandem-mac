@@ -8,6 +8,13 @@ import TandemMemory
 
 public enum Request {
     case text(String), wav([Int16]), mic
+
+    // Each WebRTC factory initializes and terminates its own device. Reuse
+    // lets the previous factory stop the next connection's audio clock.
+    package func makeDevice() -> WaveDevice? {
+        if case .mic = self { return nil }
+        return WaveDevice()
+    }
 }
 
 /// Optional limits for measurements on a real desktop. They may only
@@ -25,8 +32,12 @@ public enum Request {
 struct SessionAudio {
     var muted = false
     var confirming = false
-    var input: Bool { !muted && !confirming }
-    var output: Bool { !confirming }
+    var listeningForCancel = false
+    var input: Bool { !muted && (!confirming || listeningForCancel) }
+    // The voice channel can speculate about retries after the local UI declined.
+    // Leave input available for the next user turn. The app supplies the outcome.
+    var suppressAfterDenial = false
+    var output: Bool { !confirming && !suppressAfterDenial }
 }
 
 @MainActor public final class Loop {
@@ -71,7 +82,20 @@ struct SessionAudio {
     public var onVoiceReply: ((String) -> Void)?
     public var onSpeechStandby: (() -> Void)?
     public var onSpeech: (() -> Void)?
+    package var onRecovery: ((String) -> Void)?
     public var onAct: (() -> Void)?
+    package var editingRequest: () -> Bool = { false }
+    // Keep the previous answer during background checks. A completed task
+    // has a real result for the panel, even while the host still owns the turn.
+    public var waitingForWatchResult: Bool { brain?.hostTurn == true && waking?.completed != true }
+    public var actionPhrase: String { brain?.actionPhrase ?? "" }
+    public var showText: ((String) -> Bool)?
+    static let displayTool: Object = [
+        "type":"function", "name":"show_text",
+        "description":"When asked to print or show text on screen, display it directly in a persistent overlay while work continues. Use plain text, up to 4096 characters. No document or external message is created.",
+        "parameters":["type":"object","properties":["text":["type":"string","maxLength":4096] as Object],
+                      "required":["text"],"additionalProperties":false] as Object
+    ]
     public var onStop: ((String) -> Void)?
     public var onApprovedBatchEnd: (() -> Void)?
     public var onRequestStop: (() -> Void)?
@@ -120,12 +144,20 @@ struct SessionAudio {
     // Counts every request, typed or spoken. `history` keeps only the newest 20 for a new connection.
     private var requestNumber = 0
     private var history = [(text: String, spoken: Bool)]()
+    // Remember only the request numbers, for the lifetime of the existing history.
+    private var cancelledSends = Set<Int>()
     package var requests: [String] { history.map(\.text) }
     public var onTitle: ((String?) -> Void)?     // The task to show in the composer.
     public var onGap: ((Bool) -> Void)?          // True while there is no connection.
     public var onNotice: ((String) -> Void)?
     // The goal being worked on now: the one the model last touched, or the one a wake is checking.
     private var currentTask: String?
+    public var watchCondition: String? {
+        guard tasksEnabled else { return nil }
+        let open = board.open
+        let item = open.first { $0.id == currentTask } ?? open.first { $0.state == .active } ?? open.first
+        return item?.watch?.condition
+    }
     public var title: String? {
         guard tasksEnabled else { return nil }
         let open = board.open
@@ -133,14 +165,17 @@ struct SessionAudio {
     }
     public var reconnecting: Bool { tasksEnabled && gaps.current }
     // The user said No to an action. It stays denied, across a reconnect too, until they ask again.
+    private var pendingQuestion: ToolBridge.Review.Change?
+    private var clarificationDraft: (request:Int, window:AXUIElement, message:ToolBridge.Message, shown:Bool)?
     package private(set) var denialStanding = false
     private var liveness = Liveness()
     public var openTasks: Int { tasksEnabled ? board.open.count : 0 }
     // The check now running. sent: its request has gone out.
-    private var waking: (acts: Int, sent: Bool)?
+    private var waking: (acts: Int, sent: Bool, completed: Bool)?
     // The user took the Mac while a watch was open and nothing else was going on. After the
     // quiet its checks go on. There is no request to recheck.
     package private(set) var onlyWatching = false
+    private var continueAfterSwap = false
     private var restedAtLoss = false     // The same, when the connection was lost.
     private var watchOpen: Bool { tasksEnabled && board.open.contains { $0.state == .waiting } }
     private var wakeTask: Task<Void,Never>?
@@ -150,33 +185,195 @@ struct SessionAudio {
     private var lastEffect: String?
     private var effects = 0
 
+    // The goal a reviewed action belongs to. The model named it in this request, or a check is on
+    // it. With no goal named, a single goal being worked on is the one. With several and none
+    // named, the action is tied to no goal: a watch or another request's goal is never blamed.
+    // The model named a task with a tasks call in this user turn or this check. A check on one
+    // watch names it. The task of an earlier turn, the first of several and the words of the
+    // goal are never used to pick one.
+    private var named = false
+    private weak var tasked: LiveBrain?   // The connection whose reviews count. An older one is ignored.
+    private var reviewed: (goal: String, revision: Int, turn: Int, peer: ObjectIdentifier)?
+    // Counts each time the user asks: every typed submission, even of the same words, and every
+    // spoken request Live hands over as new. Where a standing No is lifted, this moves. A request's
+    // number in the history does not move for repeated words, so approvals are counted here.
+    private var bodyEdits = RoutineSend.BodyEdits()
+    private var selectedFile: String?
+    private var approvalTurn = 0 {
+        didSet {
+            finishSubmission()
+            attempted.removeAll()
+            bodyEdits = RoutineSend.BodyEdits()
+            selectedFile = nil
+            unavailableDraft = nil
+            interruptedDraft = nil
+            pendingSubmission = nil
+            expectedAssistantDraft = nil
+            expectedEditor = nil
+        }
+    }
+    // Local only. A different click coordinate, Return, or a replacement peer
+    // must not reopen the same submission once dispatch may have happened.
+    private var attempted: [ToolBridge.Message] = []
+    // A status question starts a new turn but the watch is still the same
+    // request. Remember the attempted update without storing the draft or AX
+    // elements past the turn. The process-local fingerprint can only veto.
+    private struct Update: Hashable {
+        let request: Int
+        let fingerprint: Int
+        init(_ request: Int, _ message: ToolBridge.Message) {
+            self.request = request
+            var hash = Hasher()
+            hash.combine(message.destination)
+            hash.combine(message.payload)
+            fingerprint = hash.finalize()
+        }
+    }
+    private var updates = Set<Update>()
+    private var pendingSubmission: (message: ToolBridge.Message, activations: Int, update: Update?)?
+    // This also runs when the connection disappears after review, before
+    // the execution closure is reached. A pointer move alone cannot send.
+    private func finishSubmission() {
+        guard let pending = pendingSubmission else { return }
+        pendingSubmission = nil
+        guard executor.activations == pending.activations else { return }
+        if let update = pending.update { updates.remove(update) }
+        if attempted.last == pending.message {
+            attempted.removeLast()
+            interruptedDraft = pending.message
+        }
+    }
+    // Preserve evidence of an unsubmitted edit through one spoken follow-up.
+    // This grants no authority. The next action needs its own instruction,
+    // matching live editor, complete text and a fresh review.
+    private var unreadEdit: (request:Int, task:String?, revision:Int?, text:String, editor:DesktopSafety.EditorIdentity)?
+    private var expectedAssistantDraft: String?
+    private var expectedEditor: DesktopSafety.EditorIdentity?
+    private var newSpeech = false
+    // A complete replacement can repair a failed insertion. Appending text
+    // to a partial or unrelated draft cannot silently make it eligible.
+    package func assistantEdit(previous: String?, expected: String, editor:DesktopSafety.EditorIdentity? = nil) {
+        unreadEdit = nil
+        let continues = previous.map { DesktopSafety.matchesAssistantText($0,expectedAssistantDraft) } == true && editor == expectedEditor
+        expectedAssistantDraft = previous == nil || continues ? expected : ""
+        expectedEditor = editor
+    }
+    // Keep a failed timer local to this addressed draft and request,
+    // even when the model changes controls or the connection rotates.
+    private var unavailableDraft: ToolBridge.Message?
+    private var interruptedDraft: ToolBridge.Message?
+    private var voiceCancelledDraft: ToolBridge.Message?
+    // Local veto only. An old edit can arrive after another send, a status
+    // question or a peer change. Retain only the recipient per request.
+    private var abandoned: [Int:String] = [:]
+    private var lastReviewTurn: Int?
+    public private(set) var timedReview = false
+    public private(set) var reviewSeconds = 5
+    public private(set) var reviewPoint: CGPoint?
+    package var reviewSource = "unknown"
+    private var expiredReview = false
+    public func reviewInputLevel() async -> Double? {
+        guard timedReview, audio.listeningForCancel, audio.input else { return nil }
+        return await connection?.inputLevel()
+    }
+    public func explicitReview() { audio.listeningForCancel = false; timedReview = false }
+    public func reviewExpired() { expiredReview = true }
+    package static let expiredAnswer = "The review expired before you answered. That action did not run."
+
+    private func reviewedGoal(host: Bool) -> String? {
+        let open = board.open
+        if named, let id = currentTask, open.contains(where:{ $0.id == id }) { return id }
+        let inPlay = goalsInPlay(host:host)
+        guard inPlay.count == 1 else { return nil }
+        // The only open goal is a watch that is waiting. The user's new words may have nothing
+        // to do with it, so it is not tied to the action. The watch still finishes on its own.
+        if !host, open.first(where:{ $0.id == inPlay[0] })?.state == .waiting { return nil }
+        return inPlay[0]
+    }
+    // The goals an unnamed action could belong to: the watches being checked in a check, and
+    // in a turn of the user's every open goal, watches included.
+    private func goalsInPlay(host: Bool) -> [String] {
+        let open = board.open
+        if host { return board.checked.filter { id in open.contains { $0.id == id } } }
+        return open.map(\.id)
+    }
     private func noteRequest(_ text: String) {
+        expiredReview = false
+        if audio.suppressAfterDenial { audio.suppressAfterDenial = false }
         guard tasksEnabled else { return }
-        if !text.isEmpty, history.last.map({ $0.spoken || $0.text != text }) ?? true { addRequest(text,spoken:false) }
+        if !text.isEmpty, cancelledSends.contains(requestNumber) || history.last?.spoken == true || history.last?.text != text {
+            addRequest(text,spoken:false)
+        }
+        pendingQuestion = nil
         denialStanding = false
+        approvalTurn += 1
+        named = false
         strandedPeers = 0
         finishCheck()
         board.userSpoke()
     }
+    private var requestWindow: AXUIElement?
+    var activeWindow: () -> AXUIElement?
     private func addRequest(_ text: String, spoken: Bool) {
+        if spoken { requestWindow = activeWindow() }
+        if !updates.isEmpty {
+            let open = Set(board.open.map(\.request))
+            updates = updates.filter { open.contains($0.request) }
+        }
         requestNumber += 1
-        history = (history + [(text,spoken)]).suffix(20)
+        if let edit = unreadEdit, requestNumber > edit.request + 1 { unreadEdit = nil }
+        if let draft = clarificationDraft, requestNumber > draft.request + 1 { clarificationDraft = nil }
+        history.append((text,spoken))
+        if history.count > 20 {
+            let number = requestNumber - history.count + 1
+            history.removeFirst()
+            cancelledSends.remove(number)
+            abandoned.removeValue(forKey:number)
+        }
+    }
+
+    // Only one current, undeclined watch can use its own request. Later
+    // instructions can withdraw a timed review, never create one.
+    private var watchRequest: TaskBoard.Item? {
+        guard board.checked.count == 1, let id = board.checked.first,
+              let item = board.open.first(where:{ $0.id == id && $0.state == .waiting }),
+              !board.isDeclined(id), board.checkRefusal() == nil,
+              item.watch?.deadline.map({ $0 > clock.now }) ?? true else { return nil }
+        return item
     }
 
     package func attachTasks(_ live: LiveBrain) {
         guard tasksEnabled else { return }
+        live.rotateHistory = true
         live.appTools = ["tasks"]
-        live.appTool = { [weak self, weak live] _, json, user in
+        if showText != nil { live.appTools.insert("show_text") }
+        live.appTool = { [weak self, weak live] name, json, user in
             guard let self else { return ["status":"failed"] }
+            if name == "show_text" {
+                guard let live, live === tasked, !paused, stopped == nil,
+                      user || (live.hostTurn && watchRequest?.showUpdates == true),
+                      let fields = try? JSONSerialization.jsonObject(with:Data(json.utf8)) as? Object,
+                      let text = fields["text"] as? String, text.count <= 4096,
+                      !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                      log.safe(text) == text, showText?(text) == true else {
+                    return ["status":"failed","reason":"No text displayed. Requires a user request and 1–4096 characters."]
+                }
+                live.noteProgress()
+                return ["status":"ok","displayed":true]
+            }
             // A host may claim completion before attempting its first desktop action.
             if !user { expireWatches(clock.now) }
             let result = board.handle(json:json,turn:user ? .user : .hostWake,request:requestNumber,
-                                      unseen:live?.changedSinceShot == true)
+                                      unseen:live?.changedSinceShot == true,approval:approvalTurn,words:history.last?.text ?? "")
             if result["status"] as? String == "ok", let task = result["task"] as? Object {
                 live?.noteProgress()
                 if user { requestTasked = true }
+                named = true
                 currentTask = task["id"] as? String
-                if let item = board.items.first(where:{ $0.id == currentTask }) { recordGoal(item,user:user) }
+                if let item = board.items.first(where:{ $0.id == currentTask }) {
+                    if !user && item.state == .done { waking?.completed = true }
+                    recordGoal(item,user:user)
+                }
             }
             onTitle?(title)
             return result
@@ -184,13 +381,66 @@ struct SessionAudio {
         // A spoken request gets its number with its first words, before a task can be made from
         // it. Later words update that entry.
         var heard = 0
-        live.onSpokenRequest = { [weak self] turn, words in
-            guard let self else { return }
-            if turn != heard { addRequest(words,spoken:true) }
+        newSpeech = false
+        live.onSpokenRequest = { [weak self, weak live] turn, words in
+            guard let self, let live, live === tasked else { return }
+            if turn != heard { addRequest(words,spoken:true); newSpeech = true }
             else if let last = history.lastIndex(where:\.spoken) { history[last].text = words }
             heard = turn
         }
-        live.onRefused = { [weak self] in self?.denialStanding = true }
+        tasked = live
+        named = false   // A new connection starts with no task named.
+        live.onInvalidatedReview = { [weak self, weak live] in
+            guard let self, let live, live === tasked else { return }
+            reviewed = nil
+            if !live.hostTurn { pendingQuestion = live.pendingQuestion }
+            if let goal = reviewedGoal(host:live.hostTurn), let reason = live.invalidReviewMessage {
+                board.reviewedWithheld(goal,keep:false)
+                board.invalidateReview(goal,reason:reason)
+            }
+        }
+        live.onRefused = { [weak self, weak live] in
+            guard let self else { return }
+            guard let live, live === tasked else { return }
+            denialStanding = true
+            audio.suppressAfterDenial = true
+            reviewed = nil
+            guard let goal = reviewedGoal(host:live.hostTurn) else { return }
+            board.decline(goal,turn:approvalTurn)
+            board.reviewedWithheld(goal,keep:false)   // The held action has its task and its No.
+        }
+        // With several goals in play and none named, a risky action is not shown for review.
+        // A No could not be tied to its goal, and a Yes could not release the right one.
+        live.reviewGate = { [weak self, weak live] in
+            guard let self else { return nil }
+            guard let live, live === tasked else { return "This connection was replaced. Nothing ran." }
+            guard reviewedGoal(host:live.hostTurn) == nil else { return nil }
+            let inPlay = goalsInPlay(host:live.hostTurn)
+            guard inPlay.count > 1 else { return nil }
+            board.withhold(inPlay)
+            log.write("local",["type":"review_withheld","tasks":inPlay])
+            return "Not shown for review and not run: \(inPlay.joined(separator:", ")) are open and this action names none of them. Call tasks with progress for the task it belongs to, or create a task for it, then send the action again. Until then none of these tasks can be marked done."
+        }
+        // The goal is fixed when the user says Yes. It counts once the whole approved action ran,
+        // on the same connection and in the same request.
+        live.onApprovedReview = { [weak self, weak live] in
+            guard let self, let live else { return }
+            reviewed = nil
+            guard live === tasked, let id = reviewedGoal(host:live.hostTurn),
+                  let item = board.items.first(where:{ $0.id == id }) else { return }
+            board.reviewedWithheld(id,keep:true)
+            reviewed = (id,item.revision,approvalTurn,ObjectIdentifier(live))
+        }
+        live.onApprovedEffect = { [weak self, weak live] in
+            guard let self, let live, live === tasked, let (goal,revision,turn,peer) = reviewed else { return }
+            reviewed = nil
+            if turn == approvalTurn, peer == ObjectIdentifier(live) { board.approved(goal,turn:turn,revision:revision) }
+        }
+        live.onNewRequest = { [weak self, weak live] in
+            guard let self, let live, live === tasked else { return }
+            newSpeech = false
+            noteRequest("")
+        }
         // Results queued on this connection with no sign yet that the service has them.
         var unproven = [(effect: String, after: Int)]()
         live.onResultSent = { [weak self] create in
@@ -204,15 +454,35 @@ struct SessionAudio {
 
     // What the user says and what the model answers.
     package func attachRequests(_ live: LiveBrain) {
-        live.onSpeech = { [weak self] in self?.noteRequest(""); self?.onSpeech?() }
+        live.onRecovery = { [weak self, weak live] status in
+            guard let self, let live, self.brain === live else { return }
+            onRecovery?(status)
+        }
+        // Live emits a callback for every transcript fragment and for a
+        // delayed handoff. Only the first words start a new review turn.
+        live.onSpeech = { [weak self, weak live] in
+            guard let self, let live, self.brain === live else { return }
+            if newSpeech || !tasksEnabled {
+                newSpeech = false
+                noteRequest("")
+            }
+            onSpeech?()
+        }
         guard let onAnswer else { return }
-        live.onAnswer = { [weak self, weak live] answer in
+        live.onAnswer = { [weak self, weak live] reply in
+            // In a request with a declined action Tandem reports what it knows: that action did not run.
+            // A declined action and one held back before review are reported in the app's words.
+            let answer = live?.answeredDeclined == true ? (self?.expiredReview == true ? Self.expiredAnswer : LiveBrain.declinedAnswer)
+                : live?.answeredWithheld == true ? (live?.invalidReviewMessage ?? LiveBrain.withheldAnswer) : reply
+            if live?.answeredWithheld == true, live?.pendingQuestion == .intent {
+                self?.clarificationDraft?.shown = true
+            }
             self?.strandedPeers = 0
             // A spoken request has no record yet. Give it one so it can be recalled later.
             if let self, let live, taskEntry == nil, !requestTasked, !live.hostTurn, !live.currentRequest.isEmpty {
                 beginEntry(live.currentRequest)
             }
-            self?.settleEntry(answer:answer,refused:live?.refusedCurrent == true)
+            self?.settleEntry(answer:answer,refused:live?.refusedCurrent == true || live?.answeredWithheld == true)
             self?.onTitle?(self?.title)
             self?.log.write("local", ["type":"answer","text":answer])
             onAnswer(answer)
@@ -231,7 +501,7 @@ struct SessionAudio {
         // A check can outlast its watch. Nothing it asks for runs after the user's time limit,
         // unless the user just approved that single goal. An unscoped action from a
         // mixed check must wait for a fresh check of the remaining goals.
-        if brain?.hostTurn == true, !approved || board.checkingSeveral {
+        if brain?.hostTurn == true, !approved || reviewSource == "countdown" || board.checkingSeveral {
             expireWatches(clock.now)
             if let note = board.checkRefusal() {
                 log.write("local",["type":"effect_held","reason":"watch_over"])
@@ -273,7 +543,13 @@ struct SessionAudio {
         board.wakeEnded(progressed:brain.map { $0.acts > check.acts } ?? false,cutOff:!check.sent || brain?.idle != true)
     }
 
-    // Called about once a second. A settled screen change or a timed check that
+    // Poll screen changes more often only during active watches. This keeps
+    // the two stable samples while avoiding two seconds of idle latency.
+    package var tickInterval: Duration {
+        watchOpen && !paused && !onStandby ? .milliseconds(250) : .seconds(1)
+    }
+
+    // A settled screen change or a timed check that
     // is due starts one model turn with a fresh screenshot. Nothing happens while
     // the user or the model is busy. A change seen meanwhile is reported only once,
     // so the watches waiting at that moment keep it for one check afterwards. It is only
@@ -289,13 +565,15 @@ struct SessionAudio {
         guard !reconnecting, brain.idle else { return }
         finishCheck()
         expireWatches(now)
+        guard !editingRequest() else { return }
         var checks = board.owed(now:now)
         for item in board.due(now:now) where !checks.contains(where:{ $0.id == item.id }) { checks.append(item) }
         guard !checks.isEmpty else { return }
         board.wakeStarted(checks.map(\.id))
         currentTask = checks.first?.id
+        named = checks.count == 1
         onTitle?(title)
-        waking = (brain.acts,false)
+        waking = (brain.acts,false,false)
         log.write("local",["type":"watch_wake","tasks":checks.map(\.id)])
         do {
             let revisions = Dictionary(uniqueKeysWithValues:checks.map { ($0.id,$0.revision) })
@@ -333,7 +611,10 @@ struct SessionAudio {
 
     // After a reconnect: what must survive the old connection.
     package func restore(_ live: LiveBrain) {
+        clarificationDraft = nil
+        unreadEdit = nil
         if denialStanding { live.carryRefusal() }
+        if let pendingQuestion { live.carryQuestion(pendingQuestion) }
         live.carry(carried)
         if paused { live.startPaused(onlyWatching ? "" : (carried.last ?? requests.last ?? "")) }
         latest = live
@@ -345,6 +626,9 @@ struct SessionAudio {
     // must not present them as something the old one had.
     private var sentRequests: [String] {
         var sent = history, end = sent.count
+        for index in sent.indices where cancelledSends.contains(requestNumber - history.count + index + 1) {
+            sent[index].text += "\n[Mac result: the message send for this request was cancelled before dispatch. Do not retry.]"
+        }
         for request in carried.reversed() {
             // Only typed requests are carried. Speech heard since then is history.
             guard let last = sent[..<end].lastIndex(where:{ !$0.spoken }), sent[last].text == request else { continue }
@@ -354,10 +638,16 @@ struct SessionAudio {
         return sent.map(\.text)
     }
     private func sendCarried() {
-        guard !paused, stopped == nil, !carried.isEmpty, let live = latest else { return }
+        let resume = continueAfterSwap && carried.isEmpty && !denialStanding && pendingQuestion == nil
+        continueAfterSwap = false
+        guard !paused, stopped == nil, resume || !carried.isEmpty, let live = latest else { return }
         let arrival = ticket
         Task { [weak self] in
-            do { try await live.sendCarried() }
+            do {
+                guard let self, self.latest === live, self.stopped == nil, !self.paused, self.ticket == arrival else { return }
+                if resume { try live.continueWork() }
+                else { try await live.sendCarried() }
+            }
             catch {
                 // A takeover, a newer request or another drop keeps them for the next turn.
                 guard let self, stopped == nil, latest === live, !paused, arrival == ticket, brain === live else { return }
@@ -399,6 +689,12 @@ struct SessionAudio {
         let busy = Busy(responseOpen:responseInFlight,toolInFlight:!brain.idle && !responseInFlight,
                         approvalOpen:audio.confirming,inputHeld:executor.heldCount > 0,
                         userActive:paused || speechPending)
+        if brain.history.due && brain.settled && busy.idle {
+            log.write("local",["type":"history_renewal","items":brain.history.items,"bytes":brain.history.bytes,"image_bytes":brain.history.imageBytes])
+            renewing = true
+            brain.close()
+            return
+        }
         let decision = policy.decide(busy:busy,nextReady:true)
         guard decision == .swap || decision == .force else { return }
         log.write("local",["type":"renewal","forced":decision == .force])
@@ -425,7 +721,7 @@ struct SessionAudio {
     private func pauseInGap() {
         onlyWatching = restedAtLoss && watchOpen
         paused = true
-        log.write("local",["type":"pause","control":"inputTap","during":"reconnect","held":executor.heldCount])
+        log.write("local",["type":"pause","control":"inputTap","input":firstInput ?? "unknown","during":"reconnect","held":executor.heldCount])
         onPause?(requests.last ?? "")
     }
     // While no connection exists, the user's input is noticed here. Esc twice still ends the session.
@@ -449,8 +745,20 @@ struct SessionAudio {
                     (error is CancellationError || error as? InputFailure == .interrupted)
                 let closed = cancelledTool || String(describing:error) == LiveBrain.closedMessage
                 let retrying = seed != nil && !(error is SessionIssue) && !(error is InputFailure)
-                guard renew, closed || retrying else { throw error }
-                let planned = renewing, approvalOpen = audio.confirming
+                let rollover = error is BackendHistory.Rollover
+                let exhausted = BackendHistory.exhausted(error)
+                guard renew, closed || retrying || rollover || exhausted else { throw error }
+                if rollover || exhausted {
+                    log.write("local",["type":"history_renewal","remote":exhausted,
+                                       "items":latest?.history.items ?? 0,"bytes":latest?.history.bytes ?? 0,
+                                       "image_bytes":latest?.history.imageBytes ?? 0])
+                    if !reconnecting { continueAfterSwap = latest?.needsContinuation == true }
+                }
+                // A full history is a healthy transport with no space left.
+                // Start its replacement immediately. A failing replacement
+                // still follows the normal retry schedule.
+                let planned = renewing || rollover || (exhausted && !reconnecting)
+                let approvalOpen = audio.confirming
                 // The user touched the Mac and the old connection never got to pause for it.
                 let touched = !paused && executor.generation != ticket
                 renewing = false
@@ -488,6 +796,9 @@ struct SessionAudio {
                 carried = latest?.unsentRequests ?? []
                 seed = Seed.build(SeedInput(openTasks:board.seed(limitCharacters:6000),requests:sentRequests,
                                             uncertain:ledger.uncertainNote(),approvalWasOpen:approvalOpen))
+                if let pendingQuestion {
+                    seed?.append("Waiting for a fresh instruction. Leave the draft untouched. " + pendingQuestion.message)
+                }
                 if denialStanding {
                     seed?.append("Before the connection ended the user declined an action. It stays declined. Do not try it again or reach the same effect another way unless the user asks again.")
                 }
@@ -561,6 +872,8 @@ struct SessionAudio {
     // setting and screen share stay as they are. False if nothing could be stopped.
     @discardableResult public func stopTask(control: StopControl) -> Bool {
         guard stopped == nil, let brain else { return false }
+        clarificationDraft = nil
+        unreadEdit = nil
         do { try brain.stopTask() }
         catch { stop("Couldn’t stop the task", control: control); return false }
         log.write("local", ["type":"task_stopped", "control":control.rawValue, "posts":executor.postedCount,
@@ -570,7 +883,7 @@ struct SessionAudio {
 
     // A typed instruction during work. The running batch is revoked first, so
     // nothing queued for the old screen can land after it.
-    @discardableResult public func steer(_ request: String) async throws -> Bool {
+    @discardableResult public func steer(_ request: String, origin: AXUIElement? = nil) async throws -> Bool {
         guard let brain, stopped == nil else { throw SessionIssue.unavailable }
         try checkInput()
         if !paused {
@@ -579,16 +892,19 @@ struct SessionAudio {
             try brain.yieldToTypedRequest()
             log.write("local", ["type":"steer", "posts":executor.postedCount, "held":executor.heldCount])
         }
-        return try await submit(request)
+        return try await submit(request,origin:origin)
     }
 
     // True once the service has the request. False if the user took over or newer words came
     // first: it has not gone out, and the note with the next turn carries it.
-    @discardableResult public func submit(_ request: String) async throws -> Bool {
+    @discardableResult public func submit(_ request: String, origin: AXUIElement? = nil) async throws -> Bool {
         guard let brain, stopped == nil else { throw SessionIssue.unavailable }
         try checkInput()
         log.write("local", ["type":"request","text":request])
         beginEntry(request)
+        // Refresh even when an identical typed request is deduplicated in history.
+        requestWindow = origin
+        newSpeech = false
         noteRequest(request)
         let arrival = ticket
         do { try await brain.submit(request); return true }
@@ -599,9 +915,13 @@ struct SessionAudio {
         }
     }
 
+    package var usesDesktop: Bool { executor.usesDesktop }
     private let executor: TandemInput.Executor
     private let log: any SessionLog
     let capture = Capture()
+    #if DEBUG
+    package func restrictCaptureToReceiver(_ pid: pid_t) { capture.receiverPID = pid }
+    #endif
 
     func refreshAfterTakeover() async throws {
         guard let release = releasedAt else { return }
@@ -647,9 +967,12 @@ struct SessionAudio {
             // Pick up anything the user edited or removed in the file by hand.
             _ = try? memory.reload()
             settings.memory = true
-            settings.memoryBriefing = memory.briefing()
+            settings.memoryBriefing = memory.briefing(includeTasks:false)
         }
-        if tasksEnabled { settings.extraTools = [TaskBoard.tool] }
+        if tasksEnabled {
+            settings.extraTools = [TaskBoard.tool]
+            if showText != nil { settings.extraTools.append(Self.displayTool) }
+        }
         return Prompt.config(context: boundary?.context ?? "", settings: settings)
     }
     private var brain: LiveBrain?
@@ -660,6 +983,7 @@ struct SessionAudio {
     public init(executor: TandemInput.Executor, log: any SessionLog, boundary: (any Boundary)? = nil,
                 startControl: StartControl? = nil) {
         self.startControl = startControl
+        activeWindow = { executor.usesDesktop ? DesktopSafety.activeWindow() : nil }
         self.executor = executor
         self.log = log
         self.boundary = boundary
@@ -720,8 +1044,29 @@ struct SessionAudio {
     func enableTakeover(_ live: LiveBrain, bridge: ToolBridge) {
         brain = live
         latest = live
+        bridge.holdDraftEdit = { [weak self, weak live] name,text,intent in
+            guard let self, let live, !abandoned.isEmpty else { return false }
+            let recipient = name.lowercased()
+            guard abandoned.values.contains(recipient) else { return false }
+            let words = (currentRequest.isEmpty ? history.last?.text ?? "" : currentRequest)
+                .trimmingCharacters(in:.whitespacesAndNewlines)
+            // An observation cannot select, erase or restore the abandoned draft.
+            if !denialStanding, !live.hostTurn, let intent, intent.authority == .ordinary, intent.kind == .edit || intent.kind == .message,
+               let body = intent.body,
+               RoutineSend.addressed(intent,request:words,message:.init(destination:name,text:text ?? body),
+                                     spoken:history.last?.spoken == true,
+                                     sameWindow:requestWindow != nil && requestWindow == activeWindow()) {
+                return false
+            }
+            log.write("local",["type":"cancelled_draft_held"])
+            return true
+        }
         invalidateFrames = { bridge.requireNewFrame() }
-        live.onApprovedBatchEnd = { [weak self] in self?.onApprovedBatchEnd?() }
+        live.onApprovedBatchEnd = { [weak self, weak live] in
+            guard let self, live === brain else { return }
+            finishSubmission()
+            onApprovedBatchEnd?()
+        }
         live.postingCounts = { [weak self] in (self?.executor.postedCharacters ?? 0,self?.executor.postedCount ?? 0) }
         live.interruptedText = { [weak self] in self?.executor.interruptedText ?? "" }
         live.onResponseActivity = { [weak self] active in
@@ -739,6 +1084,7 @@ struct SessionAudio {
         }
         live.onRequestStop = { [weak self] in
             guard let self, stopped == nil else { return }
+            unreadEdit = nil
             revokeWork()
             paused = false
             audio.confirming = false
@@ -756,6 +1102,17 @@ struct SessionAudio {
         invalidateFrames?()
     }
 
+    private var firstInput: String?
+    package func recordTakeover(_ kind: ObservedInput.Kind) {
+        if !paused && firstInput == nil { firstInput = kind.rawValue }
+    }
+    package func yieldToEditor() {
+        guard !paused, stopped == nil else { return }
+        firstInput = "composer"
+        executor.cancelBatch()
+        try? checkInput()
+    }
+
     func checkInput() throws {
         if let reason = executor.stopReason {
             stop(reason,control:.inputTap)
@@ -763,6 +1120,9 @@ struct SessionAudio {
         }
         guard !paused else { throw InputFailure.interrupted }
         if executor.generation != ticket {
+            clarificationDraft = nil
+            unreadEdit = nil
+            defer { firstInput = nil }
             // A replacement connection is still starting and cannot be paused the usual way yet.
             // It counts as input during the gap: the new connection starts paused and nothing ends.
             if reconnecting, invalidateFrames == nil, onPause != nil, stopped == nil, let brain {
@@ -777,7 +1137,7 @@ struct SessionAudio {
                 paused = true
                 audio.confirming = false
                 invalidateFrames()
-                log.write("local",["type":"pause","control":"inputTap","posts":executor.postedCount,
+                log.write("local",["type":"pause","control":"inputTap","input":firstInput ?? "unknown","posts":executor.postedCount,
                                    "held":executor.heldCount])
                 do { onPause(try brain.pause()) }
                 catch { stop("Couldn’t pause the connection") }
@@ -790,7 +1150,7 @@ struct SessionAudio {
     private func monitor(_ session: Session, deadline: ContinuousClock.Instant?) async {
         var next = ContinuousClock.now, nextTick = ContinuousClock.now + .seconds(1)
         while !Task.isCancelled && stopped == nil {
-            if ContinuousClock.now >= nextTick { nextTick = .now + .seconds(1); tick(session) }
+            if ContinuousClock.now >= nextTick { nextTick = .now + tickInterval; tick(session) }
             if let deadline, ContinuousClock.now >= deadline { stop("Timeout"); return }
             do {
                 if !paused || executor.stopReason != nil { try checkInput() }
@@ -808,13 +1168,261 @@ struct SessionAudio {
         }
     }
 
+    package func review(_ pending: String, bridge: ToolBridge, denyRisky: Bool,
+                        confirm: (String) async -> Bool) async -> ToolBridge.Review {
+        guard !denyRisky, (try? checkInput()) != nil else { return .declined }
+        let arrival = ticket
+        executor.awaitingDecision = true
+        pendingSubmission = nil
+        expiredReview = false
+        defer { executor.awaitingDecision = false }
+        var outcome: ToolBridge.Review
+        var windowChanged = false
+        func interrupted() -> Bool {
+            stopped != nil || arrival != ticket || Task.isCancelled || (try? checkInput()) == nil
+        }
+        if describeConfirmation, let act = try? JSONDecoder().decode(Act.self, from: Data(pending.utf8)) {
+            let checking = brain?.hostTurn == true
+            let original = checking ? watchRequest : nil
+            // Only use the open task for duplicate suppression. A question
+            // about a watch cannot inherit that watch's permission to send.
+            let goal = reviewedGoal(host:checking)
+            let linked = board.open.first { $0.id == goal }
+            let origin = linked?.request ?? (board.open.count == 1 ? board.open.first?.request : nil)
+            let words = currentRequest.isEmpty ? (history.last?.text ?? "") : currentRequest
+            let spoken = history.last?.spoken == true
+            let routine = act.review != .explicit
+                && tasksEnabled && brain != nil && !denialStanding
+                && (!checking || original != nil)
+                && !self.ledger.blocksTimedSend && self.approvalTurn > 0
+            let intent = act.send
+            let turn = approvalTurn
+            let request = requestNumber
+            let prior = clarificationDraft
+            if !checking { clarificationDraft = nil }
+            var candidate: ToolBridge.Message?
+            var clarification: ToolBridge.Review.Change?
+            var duplicate = false, unavailable = false
+            let resume = !checking && spoken && unreadEdit?.request == request - 1
+                && unreadEdit?.task == goal && unreadEdit?.revision == linked?.revision ? unreadEdit : nil
+            let expected = expectedAssistantDraft ?? resume?.text
+            let editor = expectedEditor ?? resume?.editor
+            if resume == nil { unreadEdit = nil }
+            outcome = await bridge.review(act,inspectMessage:true,expectedText:expected) { label,observed in
+                guard arrival == self.ticket, (try? self.checkInput()) != nil else { return false }
+                if let observed, observed == self.unavailableDraft {
+                    unavailable = true
+                    return false
+                }
+                let window = self.requestWindow
+                let currentWindow = self.activeWindow()
+                let sameWindow = !checking && window != nil && window == currentWindow
+                if let observed, observed.assistant, let origin,
+                   self.updates.contains(Update(origin,observed)),
+                   checking || intent?.kind != .repeatSend || intent?.recipient != observed.destination
+                    || !RoutineSend.mentions(observed.destination,in:words) {
+                    duplicate = true
+                    return false
+                }
+                if let observed, self.attempted.contains(where: {
+                    $0.destination == observed.destination && $0.payload == observed.payload && $0.assistant == observed.assistant
+                }) {
+                    duplicate = true
+                    return false
+                }
+                if let observed, observed.assistant, let expected {
+                    if observed.editor != editor {
+                        clarification = .conversation
+                        return false
+                    }
+                    if let intent, intent.kind == .assistant || intent.kind == .message,
+                       !RoutineSend.assistantRecipient(intent.recipient,editor:editor) {
+                        clarification = .conversation
+                        return false
+                    }
+                    if !DesktopSafety.matchesAssistantText(observed.text,expected) {
+                        let diff = zip(observed.text.utf16,expected.utf16).prefix(while: { $0 == $1 }).count
+                        let unit = observed.text.utf16.dropFirst(diff).first
+                        let structural = unit.map { [9,10,13,32,160,8203,65279,65532].contains(Int($0)) ? Int($0) : -1 } ?? -2
+                        self.log.write("local",["type":"draft_difference","expected_utf16":expected.utf16.count,
+                                                "observed_utf16":observed.text.utf16.count,
+                                                "prefix_utf16":diff,"structural_unit":structural])
+                        clarification = editor == nil ? .draft : .differentText
+                        return false
+                    }
+                }
+                let message = observed.flatMap { draft in
+                    // Legacy calls asked for a review without classifying it.
+                    // Infer only from an actual, complete edit in the intended assistant.
+                    let verified = draft.assistant && DesktopSafety.matchesAssistantText(draft.text,self.expectedAssistantDraft)
+                    guard routine, act.review == .routine_send || verified,
+                          !checking || draft.assistant else { return nil as ToolBridge.Message? }
+                    if self.lastReviewTurn != turn || self.interruptedDraft == draft { return draft }
+                    // A user can request several distinct updates to an assistant.
+                    if draft.assistant && self.attempted.contains(where:{ $0.assistant }) && self.interruptedDraft == nil {
+                        return draft
+                    }
+                    return nil
+                }
+                let inOriginalWindow = message != nil && sameWindow
+                let preview = message.flatMap { draft -> String? in
+                    let composed = draft.assistant && DesktopSafety.matchesAssistantText(draft.text,expected)
+                    if checking {
+                        guard original?.codexThrough == request, composed, intent?.authority == .ordinary, intent?.kind == .assistant,
+                              intent?.recipient == draft.destination, intent?.window_only == false else { return nil }
+                        return RoutineSend.codexPreview(draft)
+                    }
+                    if !draft.assistant && (!draft.attachments.isEmpty || self.selectedFile != nil) {
+                        return RoutineSend.prepared(intent,request:words,message:draft,
+                                                    sameWindow:inOriginalWindow,edited:self.bodyEdits.includes(draft.destination),
+                                                    attached:self.selectedFile)
+                    }
+                    if inOriginalWindow, let prior, prior.shown, prior.request + 1 == request,
+                       prior.window == window, prior.message == draft, !self.bodyEdits.includes(draft.destination),
+                       intent?.authority == .ordinary, intent?.kind == .answer, intent?.recipient == draft.destination,
+                       let body = intent?.body, RoutineSend.matches(body,draft.text,spoken:spoken) {
+                        return RoutineSend.summary(destination:draft.destination,text:draft.text)
+                    }
+                    if draft.assistant && self.board.retainedUpdates(in:request) { return nil }
+                    let instruction = resume == nil ? words : (self.history.last?.text ?? "")
+                    return RoutineSend.preview(intent,request:instruction,message:draft,spoken:spoken,
+                                               sameWindow:inOriginalWindow,composed:composed,resuming:resume != nil)
+                }
+                if observed?.assistant == true, preview == nil, act.review == .routine_send, !checking,
+                   intent?.authority != .consequential, resume != nil || editor != nil ||
+                   (spoken && !RoutineSend.mentions("Codex",in:self.history.last?.text ?? "")) {
+                    if let message, intent?.authority == .ordinary, intent?.kind == .assistant || intent?.kind == .message,
+                       intent?.window_only == true, !inOriginalWindow,
+                       DesktopSafety.matchesAssistantText(message.text,expected) {
+                        clarification = .originWindow
+                    } else {
+                        clarification = .intent
+                    }
+                    return false
+                }
+                // Sound can stop the countdown before the cancellation words
+                // arrive. A delayed withdrawal cannot reopen that same draft.
+                if spoken, preview == nil, let observed, let cancelled = self.voiceCancelledDraft,
+                   observed.destination == cancelled.destination, observed.payload == cancelled.payload,
+                   observed.attachments == cancelled.attachments, observed.assistant == cancelled.assistant {
+                    self.log.write("local",["type":"cancelled_draft_held"])
+                    return false
+                }
+                if act.review != .explicit && intent?.authority != .consequential && preview == nil {
+                    let reason = !routine ? "turn" : message == nil ? "composer" :
+                        window == nil ? "missing_origin" : currentWindow == nil ? "missing_focus" :
+                        !inOriginalWindow ? "changed_window" : "request"
+                    self.log.write("local",["type":"review_fallback","reason":reason])
+                    if (spoken || intent?.authority == .conflict || intent?.authority == .unclear), !checking, let message, !message.assistant, message.attachments.isEmpty,
+                       self.selectedFile == nil, RoutineSend.ordinary(message) {
+                        // A missing instruction or scope is a question, never a
+                        // timed-out refusal. Keep the microphone open.
+                        self.abandoned[request] = message.destination.lowercased()
+                        if inOriginalWindow, let window, let intent, intent.kind == .clarify,
+                           RoutineSend.addressed(intent,request:words,message:message,spoken:true,sameWindow:true) {
+                            self.clarificationDraft = (request,window,message,false)
+                        }
+                        clarification = !inOriginalWindow && intent?.window_only == true && intent?.kind != .clarify ? .scope : .intent
+                        return false
+                    }
+                }
+                let requestedSeconds = act.reviewSeconds ?? 5
+                self.reviewSeconds = (5...10).contains(requestedSeconds) ? requestedSeconds : 5
+                self.reviewPoint = bridge.reviewPoint(act)
+                self.timedReview = preview != nil
+                candidate = observed
+                var reviewAudio = self.audio
+                reviewAudio.listeningForCancel = self.timedReview
+                reviewAudio.confirming = true
+                self.audio = reviewAudio
+                defer {
+                    self.reviewPoint = nil
+                    self.timedReview = false
+                }
+                // A zero interval can skip only the pause. The same target,
+                // draft, activation and duplicate checks still run.
+                let immediate = requestedSeconds == 0 && !checking && !spoken && !self.currentRequest.isEmpty
+                    && preview != nil && RoutineSend.hasWaiver(intent,request:words)
+                    && message?.attachments.isEmpty == true && self.selectedFile == nil
+                    && message?.assistant == false
+                    && self.interruptedDraft == nil && self.ledger.uncertainNote() == nil
+                    && self.attempted.isEmpty && self.lastReviewTurn != turn
+                self.lastReviewTurn = self.approvalTurn
+                self.reviewSource = immediate ? "direct" : "unknown"
+                let choice = immediate ? true : await confirm(preview ?? label)
+                self.log.write("local",["type":"review_choice","source":self.reviewSource,"timed":self.timedReview && !immediate,"allowed":choice,"expired":self.expiredReview])
+                unavailable = self.reviewSource == "unavailable"
+                if unavailable && turn == self.approvalTurn { self.unavailableDraft = observed }
+                if !choice, !checking, turn == self.approvalTurn, let observed, !observed.assistant,
+                   ["voice","button","typed","escape","timeout"].contains(self.reviewSource) {
+                    self.abandoned[request] = observed.destination.lowercased()
+                }
+                if !choice, preview != nil, !checking, request > 0, request == self.requestNumber,
+                   ["voice","button","typed","escape"].contains(self.reviewSource) {
+                    self.cancelledSends.insert(request)
+                    if self.reviewSource == "voice" { self.voiceCancelledDraft = observed }
+                }
+                windowChanged = choice && preview != nil && inOriginalWindow && window != self.activeWindow()
+                return choice
+            }
+            if duplicate {
+                self.audio.confirming = false
+                log.write("local",["type":"duplicate_held"])
+                return .alreadyAttempted
+            }
+            if let clarification { outcome = .invalidated(clarification) }
+            if unavailable { outcome = .invalidated(.countdown) }
+            if resume != nil, turn == approvalTurn, candidate != nil { unreadEdit = nil }
+            if turn == approvalTurn, request == requestNumber, routine, !checking, spoken, resume == nil,
+               outcome == .invalidated(.unreadable) || outcome == .invalidated(.differentText),
+               let expected, !expected.isEmpty, let editor, let intent,
+               intent.kind == .assistant || (intent.kind == .message && intent.body == expected),
+               intent.authority == .ordinary, act.review == .routine_send,
+               !attempted.contains(where:{ $0.assistant && DesktopSafety.matchesAssistantText($0.text,expected) }),
+               RoutineSend.assistantRecipient(intent.recipient,editor:editor),
+               !intent.window_only || (requestWindow != nil && requestWindow == activeWindow()) {
+                unreadEdit = (request,goal,linked?.revision,expected,editor)
+            }
+            if windowChanged { outcome = .invalidated(.window) }
+            if outcome == .approved && interrupted() {
+                outcome = .invalidated(.input)
+            }
+            if turn == approvalTurn {
+                interruptedDraft = nil
+                if let candidate, outcome == .approved {
+                    attempted.append(candidate)
+                    var reserved: Update?
+                    if candidate.assistant {
+                        let update = Update(origin ?? requestNumber,candidate)
+                        if updates.insert(update).inserted { reserved = update }
+                    }
+                    pendingSubmission = (candidate,executor.activations,reserved)
+                }
+                if case .invalidated(let reason) = outcome, [.control,.focus,.draft].contains(reason) {
+                    interruptedDraft = candidate
+                }
+            }
+        } else {
+            audio.confirming = true
+            outcome = await confirm(pending) ? .approved : .declined
+            if outcome == .approved && interrupted() { outcome = .invalidated(.input) }
+        }
+        var event: Object = ["type":"review_validated","allowed":outcome == .approved]
+        if case .invalidated(let change) = outcome { event["reason"] = change.rawValue }
+        log.write("local",event)
+        if outcome == .declined { audio.suppressAfterDenial = true }
+        audio.confirming = false
+        audio.listeningForCancel = false
+        return outcome
+    }
+
     // seconds is the harness's outer limit. The app passes nil and runs until Stop.
     public func start(_ request: Request, key: String, seconds: Int?, denyRisky: Bool,
                       confirm: @escaping (String) async -> Bool) async throws -> String {
         let deadline = seconds.map { ContinuousClock.now + .seconds($0) }
-        let device: WaveDevice?
-        if case .mic = request { device = nil } else { device = WaveDevice() }
-        try Self.preflight(mic: device == nil)
+        let microphone: Bool
+        if case .mic = request { microphone = true } else { microphone = false }
+        try Self.preflight(mic:microphone)
         ticket = executor.generation
         logStart(seconds:seconds,denyRisky:denyRisky)
         if case .text(let text) = request, denyRisky && LiveBrain.risky(text) {
@@ -824,14 +1432,13 @@ struct SessionAudio {
             return "REFUSED"
         }
         guard !key.isEmpty else { throw SessionIssue.credential }
-        if speakerEnabled { try device?.enableOutput() }
+        renderedBuffers = 0
         try await capture.start()
         do {
-            let result = try await run(request, device: device, key: key, deadline: deadline,
+            let result = try await run(request, key: key, deadline: deadline,
                                        denyRisky: denyRisky, confirm: confirm)
-            renderedBuffers = device?.renderedBuffers ?? 0
-            if let device, speakerEnabled {
-                log.write("local", ["type":"audio_playout", "audible_buffers":device.renderedBuffers])
+            if !microphone, speakerEnabled {
+                log.write("local", ["type":"audio_playout", "audible_buffers":renderedBuffers])
             }
             try await capture.stop()
             return result
@@ -841,11 +1448,14 @@ struct SessionAudio {
         }
     }
 
-    private func run(_ request: Request, device: WaveDevice?, key: String, deadline: ContinuousClock.Instant?,
+    private func run(_ request: Request, key: String, deadline: ContinuousClock.Instant?,
                      denyRisky: Bool, confirm: @escaping (String) async -> Bool) async throws -> String {
         // Only the app's open-ended session reconnects. A harness run ends with its connection.
         try await sustain(renew:onAnswer != nil && !denyRisky,deadline:deadline) { seed in
-            try await self.attempt(request,seed:seed,device:device,key:key,deadline:deadline,denyRisky:denyRisky,confirm:confirm)
+            let device = request.makeDevice()
+            if self.speakerEnabled { try device?.enableOutput() }
+            defer { self.renderedBuffers += device?.renderedBuffers ?? 0 }
+            return try await self.attempt(request,seed:seed,device:device,key:key,deadline:deadline,denyRisky:denyRisky,confirm:confirm)
         }
     }
 
@@ -856,7 +1466,7 @@ struct SessionAudio {
         if seed != nil { absorbInput(); if let stopped { return stopped } } else { try checkInput() }
         let session = try Session(model: .live, wave: device, log: log, config: configuration)
         connection = session
-        if audio.muted { session.setAudio(input:false,output:true) }
+        if audio.muted || !audio.output { session.setAudio(input:audio.input,output:audio.output) }
         let bridge = ToolBridge(executor: executor, validate: { [weak self, boundary, beforeEvent] event in
             try beforeEvent?(event)
             try boundary?.validate(event)
@@ -866,6 +1476,19 @@ struct SessionAudio {
             }
             #endif
         })
+        bridge.assistantEdit = { [weak self] previous,expected,editor in
+            self?.assistantEdit(previous:previous,expected:expected,editor:editor)
+        }
+        // A web editor may recreate its text node after an edit. Remember
+        // the edit for the whole request window, independent of node identity.
+        bridge.onBodyEdit = { [weak self] window, name in
+            guard let self, window == nil || window == self.requestWindow else { return }
+            self.bodyEdits.record(name)
+        }
+        bridge.onAttachment = { [weak self] name,window in
+            guard let self else { return }
+            self.selectedFile = window != nil && window == self.requestWindow ? name : nil
+        }
         bridge.clearPointer = clearPointer
         let live = LiveBrain(transport: session, log: log, settle: { [unowned self] in
             let arrival = ticket
@@ -899,26 +1522,8 @@ struct SessionAudio {
                 try await boundary?.observed(act, result)
             }
             return result
-        }, confirm: { [unowned self] pending in
-            guard !denyRisky, (try? checkInput()) != nil else { return false }
-            let arrival = ticket
-            executor.awaitingDecision = true
-            audio.confirming = true
-            defer { executor.awaitingDecision = false }
-            let approved: Bool
-            if describeConfirmation, let act = try? JSONDecoder().decode(Act.self, from: Data(pending.utf8)) {
-                approved = await bridge.approve(act) { label in
-                    guard arrival == self.ticket, (try? self.checkInput()) != nil else { return false }
-                    return await confirm(label)
-                }
-            } else {
-                approved = await confirm(pending)
-            }
-            // A harness refusal ends the session. Never reopen the mic during teardown.
-            guard stopped == nil, !denyRisky else { return false }
-            audio.confirming = false
-            guard approved, arrival == ticket, (try? checkInput()) != nil else { return false }
-            return true
+        }, review: { [unowned self] pending in
+            await review(pending,bridge:bridge,denyRisky:denyRisky,confirm:confirm)
         })
         enableObservation(live)
         attachTasks(live)
@@ -939,13 +1544,17 @@ struct SessionAudio {
             onResumeSpeech?()
             return true
         }
-        live.onVoiceReply = onVoiceReply
+        live.onVoiceReply = { [weak self] words in
+            guard let self, audio.output else { return }
+            onVoiceReply?(words)
+        }
         attachRequests(live)
         brain = live
         let monitor = Task { await self.monitor(session, deadline: deadline) }
         defer {
             monitor.cancel()
             live.close()
+            finishSubmission()
             invalidateFrames = nil
             brain = nil
             connection = nil
@@ -1003,6 +1612,7 @@ struct SessionAudio {
 // Test-only control of the private review gate when using an offscreen
 // confirmation closure in place of Loop.attempt's live WebRTC transport.
 extension Loop {
+    package var outputAllowed: Bool { audio.output }
     package func auditReview(_ active: Bool) { audio.confirming = active }
     // The state Loop.attempt leaves while a replacement connection starts: the old attempt's
     // defer cleared invalidateFrames, and the new attempt has set its brain before connecting.

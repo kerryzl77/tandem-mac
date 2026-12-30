@@ -175,7 +175,9 @@ import TandemMemory
 
     let plain = try instructions(Prompt.config())
     #expect(plain == Prompt.desktop)
-    #expect(plain.split(separator:"\n").count == 10)
+    #expect(plain.split(separator:"\n").count == 12)
+    #expect(plain.contains("Never ask twice for an unchanged retry"))
+    #expect(plain.contains("Keep authorization within the named recipient, content and scope"))
     #expect(plain.contains("website permission") && plain.contains("system permission"))
     for hint in ["DONE", "BLOCKED", "return", "scroll", "cmd+n", "cmd+shift+n", "private window", "new items", "Safari", "Privacy mask"] {
         #expect(!plain.localizedCaseInsensitiveContains(hint))
@@ -311,8 +313,13 @@ import TandemMemory
     pixels[50] = 1
     #expect(tracker.observe(pixels) == false)
     #expect(tracker.observe(pixels) == true)
+    #expect(tracker.cadence == .milliseconds(100))
     pixels[0...2] = [1, 2, 3]
     #expect(tracker.observe(pixels) == false)
+    #expect(tracker.cadence == .milliseconds(50))
+    #expect(tracker.observe(pixels) == false)
+    #expect(tracker.observe(pixels) == false)
+    #expect(tracker.observe(pixels) == true)
     #expect(tracker.observe([]) == false)
 }
 
@@ -327,6 +334,19 @@ import TandemMemory
     #expect(p.problem != nil)
     p.observe(BatchResult([]),act:nil,frame:"e",stable:true,look:true)
     #expect(p.problem == nil)
+}
+
+@Test func switchingAppsDoesNotRepeatOrClearAnUnverifiedSubmission() {
+    var progress = Progress()
+    let send = Act(frameID:"a",commands:[.key(["return"])])
+    progress.observe(BatchResult([.ok]),act:send,frame:"b",stable:true,approved:true)
+    let open = Act(frameID:"b",commands:[.openApp("Browser")])
+    #expect(progress.refusal(open) == nil)
+    #expect(progress.refusal(Act(frameID:"b",commands:[.key(["return"]),.openApp("Browser")])) != nil)
+    progress.observe(BatchResult([.ok]),act:open,frame:"c",stable:true)
+    #expect(progress.refusal(Act(frameID:"c",commands:[.key(["return"])])) != nil)
+    progress.observe(BatchResult([]),act:nil,frame:"d",stable:true,look:true)
+    #expect(progress.refusal(Act(frameID:"d",commands:[.key(["return"])])) == nil)
 }
 
 @Test func boundRetriesAndRequireNewLookForConsequences() {
@@ -376,12 +396,14 @@ import TandemMemory
     #expect((previous["reasoning"] as? Object)?["effort"] as? String == "low")
     let act = try #require((current["tools"] as? [Object])?.first)
     let info = try #require(act["description"] as? String)
-    for term in ["1 to 3", "one click", "open_app", "waits", "return", "screen_changing"] {
+    for term in ["1 to 3", "Group independent, reversible single left clicks", "Separate dependent clicks and double-clicks",
+                 "open_app", "waits", "return", "screen_changing"] {
         #expect(info.contains(term))
     }
     let schema = try #require(act["parameters"] as? Object)
     let fields = try #require(schema["properties"] as? Object)
-    #expect(fields["needs_confirmation"] != nil)
+    #expect((fields["review"] as? Object)?["enum"] as? [String] == ["routine_send","explicit"])
+    #expect((fields["review_seconds"] as? Object)?["enum"] as? [Int] == [0,5,6,7,8,9,10])
     let commands = try #require(fields["commands"] as? Object)
     let items = try #require(commands["items"] as? Object)
     let variants = try #require(items["anyOf"] as? [Object])
@@ -626,7 +648,7 @@ import TandemMemory
     #expect(brain.currentRequest.count > 5000 && brain.currentRequest.hasSuffix("finally QUAGGA"))
 }
 
-// Keep the final correction even after 2,000 sentences.
+// Codex's case: 2,000 sentences, then one correction. The correction is the part that must survive.
 @MainActor @Test(arguments:[true,false]) func lastCorrectionSurvivesAVeryLongRequest(typed: Bool) async throws {
     let fake = Playback()
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{_,_ in BatchResult([])},confirm:{_ in false})
@@ -911,7 +933,8 @@ import TandemMemory
     fake.close()
     _ = try? await run.value
     #expect(fake.captures == 1 && answers == ["new"])
-    #expect(fake.sent.contains { $0["type"] as? String == "response.cancel" && $0["response_id"] as? String == "old" })
+    #expect(fake.rows.contains { $0["type"] as? String == "response_retired" })
+    #expect(!fake.sent.contains { $0["type"] as? String == "response.cancel" })
 }
 
 @MainActor @Test func modelStopPreemptsActiveBatchAndKeepsConversation() async throws {
@@ -1012,12 +1035,11 @@ func takeoverFrameMustPostdateRelease(sample: String) async throws {
     emit(#"{"type":"response.created","response":{"id":"delayed"}}"#)
     emit(#"{"type":"response.output_text.done","text":"stale"}"#)
     emit(#"{"type":"response.completed","response":{"id":"delayed"}}"#)
-    for _ in 0..<5000 where !fake.sent.contains(where:{ $0["type"] as? String == "response.cancel" }) {
+    for _ in 0..<5000 where !fake.rows.contains(where:{ $0["type"] as? String == "response_retired" }) {
         await Task.yield()
     }
-    let cancel = try #require(fake.sent.first { $0["type"] as? String == "response.cancel" })
-    let token = try #require(cancel["event_id"] as? String)
-    emit(#"{"type":"error","error":{"client_event_id":"\#(token)","message":"response already finished"}}"#)
+    try #require(fake.rows.contains { $0["type"] as? String == "response_retired" })
+    #expect(!fake.sent.contains { $0["type"] as? String == "response.cancel" })
     emit(#"{"type":"response.created","response":{"id":"fresh"}}"#)
     emit(#"{"type":"response.output_text.done","text":"new"}"#)
     emit(#"{"type":"response.completed","response":{"id":"fresh"}}"#)
@@ -1042,7 +1064,7 @@ func takeoverFrameMustPostdateRelease(sample: String) async throws {
         await Task.yield()
     }
     try brain.pause()
-    try #require(fake.sent.contains { $0["type"] as? String == "response.cancel" })
+    try #require(fake.rows.contains { $0["type"] as? String == "response_retired" })
     for _ in 0..<2 {
         emit(#"{"type":"response.output_item.done","response_id":"old","item":{"type":"function_call","name":"stop","call_id":"halt","arguments":"{}"}}"#)
     }
@@ -1304,7 +1326,9 @@ func takeoverFrameMustPostdateRelease(sample: String) async throws {
     if interrupted { #expect(executor.postedCharacters < 9) }
     else { #expect(executor.postedCharacters == 9) }
     #expect(brain.currentRequest == "Type old batch in the" + tail)
-    #expect(fake.sent.filter { $0["type"] as? String == "response.cancel" }.count == (interrupted ? 1 : 0))
+    // After an edit, the text stays posted but the outstanding follow-up loses authority.
+    let retired = interrupted || delivery == "afterAct"
+    #expect(fake.rows.filter { $0["type"] as? String == "response_retired" }.count == (retired ? 1 : 0))
     #expect(fake.sent.filter { $0["type"] as? String == "response.create" }.count == (interrupted ? 0 : 1))
 }
 
@@ -1383,7 +1407,7 @@ func speechRechecksInterruptedWork(path: String) async throws {
     emit(#"{"type":"response.completed","response":{"id":"fresh"}}"#)
     for _ in 0..<5000 where replies.isEmpty { await Task.yield() }
     #expect(replies == ["New answer"])
-    #expect(!fake.sent.contains { $0["type"] as? String == "response.cancel" && $0["response_id"] as? String == "fresh" })
+    #expect(!fake.sent.contains { $0["type"] as? String == "response.cancel" })
     #expect(!fake.sent.contains { $0["type"] as? String == "response.create" })
 }
 
@@ -1583,6 +1607,7 @@ func spokenFollowUpDuringLocalTask(path: String) async throws {
             }
             return BatchResult([.ok])
         },confirm:{ [unowned self] _ in approvals += 1; return allow })
+        brain.onResponseRetired = { [unowned self] in cancelled.append($0) }
         brain.clock = clock
         brain.onAnswer = { [unowned self] in answers.append($0) }
         run = Task { [brain] in try await brain!.run {} }
@@ -1625,9 +1650,7 @@ func spokenFollowUpDuringLocalTask(path: String) async throws {
         try #require(held)
     }
     var creates: Int { fake.sent.filter { $0["type"] as? String == "response.create" }.count }
-    var cancelled: [String] {
-        fake.sent.filter { $0["type"] as? String == "response.cancel" }.compactMap { $0["response_id"] as? String }
-    }
+    private(set) var cancelled = [String]()
     var notes: [Object] { fake.rows.compactMap { $0["takeover"] as? Object } }
 }
 
@@ -2223,6 +2246,77 @@ private extension Rig {
     }
 }
 
+// Before the next quiet period, even the latest frame predates the correction.
+// The outstanding create can already have a named delegation but no response.
+@MainActor @Test(arguments:["pending","claimed","started"],["act","stop","text"])
+func correctionOvertakesUnansweredSpeechCreate(stage: String, output: String) async throws {
+    let rig = Rig()
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.drain()
+    try await rig.startSpeech("Open the document.")
+    rig.completed("old")
+    await rig.drain()
+    await rig.quiet()
+    #expect(rig.creates == 2)
+    let frame = rig.fake.captures
+    if stage == "claimed" { rig.delegated("earlier") }
+    if stage == "started" { rig.created("earlier") }
+    rig.heard(" Wait, leave it closed and tell me its name.")
+    await rig.drain()
+    if stage != "started" { rig.created("earlier") }
+    if output == "text" {
+        rig.reply("earlier","Opened")
+    } else {
+        if output == "act" { rig.fake.stream.yield(try playbackAction("obsolete",frame:"f_\(frame)")) }
+        else { rig.halt("obsolete") }
+        rig.completed("earlier")
+    }
+    await rig.drain()
+    #expect(rig.executed.count == 1 && rig.answers.isEmpty && rig.brain.speechPending)
+    await rig.quiet()
+    #expect(rig.creates == 3 && rig.fake.captures > frame)
+    #expect(rig.state.contains("Open the document. Wait, leave it closed and tell me its name."))
+    rig.created("corrected")
+    rig.reply("corrected","Budget")
+    await rig.drain()
+    #expect(rig.answers == ["Budget"] && rig.executed.count == 1)
+    #expect(rig.brain.idle && rig.brain.settled)
+    await rig.finish()
+}
+
+// The spoken delegation and the local quiet recovery get one answer between
+// them. The previous typed request still has a separate late reply.
+@MainActor @Test func spokenAnswerDischargesMergedRecovery() async throws {
+    let rig = Rig()
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.drain()
+    try await rig.brain.submit("Open the document")
+    try rig.brain.pause(reason:"speech")
+    rig.brain.resume()
+    rig.heard("Just read the filename instead")
+    await rig.drain()
+    await rig.quiet()
+    #expect(rig.creates == 2)
+    rig.delegated("spoken")
+    rig.created("spoken")
+    rig.reply("spoken","Budget")
+    await rig.drain()
+    rig.created("old")
+    rig.reply("old","Opened")
+    await rig.drain()
+    rig.clock.advance(.seconds(30))
+    await rig.drain()
+    #expect(rig.cancelled.contains("old") && rig.answers == ["Budget"])
+    #expect(rig.creates == 2 && rig.brain.idle && rig.brain.settled)
+    try await rig.brain.submit("What is the extension?")
+    rig.created("next")
+    rig.reply("next","PDF")
+    await rig.drain()
+    #expect(rig.answers == ["Budget","PDF"] && rig.executed.isEmpty)
+    #expect(rig.brain.idle && rig.brain.settled)
+    await rig.finish()
+}
+
 @MainActor @Test func spokenChangeIsSentOnceAndActsOnce() async throws {
     let rig = Rig()
     try await rig.startSpeech("Change the goal:")
@@ -2237,7 +2331,7 @@ private extension Rig {
     await rig.drain()
     #expect(rig.creates == 2)
     #expect(rig.state.contains("“Change the goal: continue only through 120.”"))
-    for part in ["interrupted","only if they ask","call stop","unclear, ask","new frame","No prior approval","Characters posted: 0"] {
+    for part in ["interrupted","continue unfinished work","Apply corrections","call stop","unclear, ask","new frame","No prior approval","Characters posted: 0"] {
         #expect(rig.state.contains(part))
     }
     #expect(rig.notes.last?["current_request"] as? String == "Change the goal: continue only through 120.")
@@ -2621,6 +2715,61 @@ private extension Rig {
         await drain()
         #expect(answers == ["Stopped by request"])
     }
+}
+
+// One second after an answer Live delegated again
+// with nothing said. The service does not accept response.cancel, so that response kept running.
+// The typed request that went out at the same moment was sent while it ran and never got a
+// response of its own: the session sat silent until the limit. The unasked response is dropped
+// as before, and when it ends with the typed request still unanswered, the request is asked again.
+@MainActor @Test(arguments:["swallowed","answeredAnyway"])
+func aTypedRequestSwallowedByAnUnaskedDelegationIsAskedAgain(order: String) async throws {
+    let rig = Rig()
+    rig.emit(#"{"type":"session.started"}"#)
+    try await rig.brain.submit("Stage the exclusions and hold the draft")
+    rig.created("first")
+    rig.reply("first","The revision request is staged locally and unsent.")
+    await rig.drain()
+    try #require(rig.answers.count == 1)
+    let correction = "Actually make that strictly under 20. Send the correction."
+    rig.delegated("unasked")
+    rig.created("unasked")
+    await rig.until { rig.cancelled.contains("unasked") }
+    try #require(rig.cancelled.contains("unasked"))
+    try await rig.brain.submit(correction)
+    await rig.drain()
+    // Locally retired responses can still request a tool.
+    #expect(!rig.fake.sent.contains { $0["type"] as? String == "response.cancel" })
+    rig.emit(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"look","call_id":"stale-look","arguments":"{}"}}"#)
+    rig.completed("unasked")
+    await rig.drain()
+    // Its call is answered as interrupted. It takes no screenshot and gets no reply of its own.
+    #expect(rig.fake.rows.contains { $0["type"] as? String == "interrupted_call" && $0["call_id"] as? String == "stale-look" })
+    #expect(!rig.fake.rows.contains { $0["type"] as? String == "result" && $0["call_id"] as? String == "stale-look" })
+    #expect(rig.executed.isEmpty && rig.answers.count == 1 && rig.brain.currentRequest == correction)
+    let creates = rig.creates
+    if order == "answeredAnyway" {
+        // The service does start the typed request's own response. Nothing is asked twice.
+        rig.created("own")
+        rig.reply("own","Corrected and sent.")
+        await rig.drain()
+    }
+    rig.clock.advance(.seconds(3))
+    await rig.until { rig.creates > creates || order == "answeredAnyway" }
+    await rig.drain()
+    let again = rig.fake.rows.filter { $0["type"] as? String == "merged_retry" }.count
+    if order == "answeredAnyway" {
+        #expect(again == 0 && rig.creates == creates && rig.answers.last == "Corrected and sent.")
+        return
+    }
+    #expect(again == 1 && rig.creates == creates + 1)
+    // The words themselves are not sent a second time.
+    let texts = rig.fake.sent.compactMap { ((($0["item"] as? Object)?["content"] as? [Object])?.first?["text"]) as? String }
+    #expect(texts.filter { $0 == correction }.count == 1 && texts.last == LiveBrain.mergedNote)
+    rig.created("again")
+    rig.reply("again","Corrected and sent.")
+    await rig.drain()
+    #expect(rig.answers.last == "Corrected and sent." && rig.answers.count == 2)
 }
 
 @MainActor @Test(arguments:["answered","acting"]) func wordlessDelegationCannotStop(path: String) async throws {
@@ -3037,7 +3186,7 @@ func typedTailBelongsToTheInterruptedCommand(path: String) async throws {
     let note = try desk.note(), posted = desk.executor.postedCharacters
     #expect(posted > 0 && posted < 400)
     #expect(Set(note.keys) == ["previous_request","posted_characters","current_request","state"])
-    #expect(note["state"] as? String == "The user spoke and the action was interrupted. Characters posted: \(posted). The user's new request, in their words: “Use bold” Act on those words. Continue earlier work only if they ask for it. If they ask to stop, call stop. If they are unclear, ask. Check this new frame. No prior approval carries over.")
+    #expect(note["state"] as? String == "The user spoke and the action was interrupted. Characters posted: \(posted). The user's new request, in their words: “Use bold” If they ask to stop, call stop. Honor a pause, refusal or replacement immediately. For a question or aside, answer briefly and continue unfinished work. Apply corrections and preserve unaffected tasks. If unclear, ask before acting. Verify prior effects on the new frame. No prior approval carries over.")
     await desk.finish()
 }
 
@@ -3422,8 +3571,23 @@ func observationEndsPromptly(route: String, at time: Int) async throws {
     }
     #expect(!ModelSettings().observeChange && !Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:Playback()).settings.observeChange)
     let off = try encoded(.init())
-    // The whole session configuration at db33dfe.
-    #expect(SHA256.hash(data:Data(off.utf8)).map { String(format:"%02x",$0) }.joined() == "c694a9c566444bff56ed315b2ae7b4412df67317059b042790f47a02148857c5")
+    // Keep the grouping contract in the model's tool description.
+    #expect(off.contains("Group independent, reversible single left clicks"))
+    let configurationHash = SHA256.hash(data:Data(off.utf8)).map { String(format:"%02x",$0) }.joined()
+    #expect(off.contains("routine_send") && off.contains("ordinary messages and assistant prompts"))
+    #expect(off.contains("Never ask for a second approval by voice"))
+    #expect(off.contains("Draft first, then submit separately on the new frame"))
+    #expect(off.contains("group type and a safe click"))
+    #expect(off.contains("then focus another text field or click a visible safe form button"))
+    #expect(off.contains("Never treat silence as permission"))
+    #expect(off.contains("Verify delivery in the receiving app"))
+    #expect(off.contains("Default to 5 seconds even for an exact message"))
+    #expect(off.contains("specifically asks in writing to skip the wait"))
+    #expect(off.contains("Answer status questions by inspecting the screen and existing results. Leave fields untouched."))
+    #expect(off.contains("For a Codex assistant prompt use Codex as the recipient."))
+    #expect(off.contains("If delivery remains uncertain, explain the duplicate risk and ask before a new attempt."))
+    #expect(off.contains("window active when the request began"))
+    #expect(configurationHash == "2ead3dac503d84a14384e7d32c9498cb0a995d8cd6a132a9cd71f6b906ee3e91")
     var settings = ModelSettings()
     settings.observeChange = true
     let backend = ((Prompt.config(settings:settings)["delegation"] as? Object)?["responses"] as? Object)
@@ -3848,7 +4012,7 @@ func lateCallIsNotWorkToInterrupt(path: String) async throws {
         return try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","item":item] as Object)
     }
     fake.stream.yield(Data(#"{"type":"session.started"}"#.utf8))
-    fake.stream.yield(try call("r1","recall",#"{"query":"sample report"}"#))
+    fake.stream.yield(try call("r1","recall",#"{"query":"sample report","history":true}"#))
     fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
     fake.stream.yield(try call("r2","remember",#"{"text":"the wifi password is maple123"}"#))
     fake.stream.yield(Data(#"{"type":"response.completed"}"#.utf8))
@@ -4995,7 +5159,7 @@ func aForgottenOpenGoalStaysForgotten(how: String, then: String) async throws {
     #expect(executor.heldCount == 0)
 }
 
-// A connection that starts paused still reports ready, reads
+// Codex's handshake case: a connection that starts paused still reports ready, reads
 // its expiry and sends its seed. It sends no screenshot until the app resumes it.
 @MainActor @Test func aPausedConnectionStillCompletesItsStart() async throws {
     let fake = Playback()
@@ -5589,6 +5753,120 @@ func pausedStartWithoutSavedRequest(route: String) async throws {
     await rig.finish()
 }
 
+// After a declined review the model said, accurately, that nothing
+// was sent. Tandem counted the declined action as a failed one, rejected the report and asked for
+// another response, and the voice announced retries. A declined review ran nothing, so the
+// report ends the turn. A look afterwards changes nothing about that.
+@MainActor @Test(arguments:[false,true]) func aDeclinedReviewEndsItsTurnOnTheReport(look: Bool) async throws {
+    let rig = Rig()
+    let brain = rig.brain!
+    var unsent = [Bool]()
+    rig.allow = false
+    brain.onAnswer = { [unowned rig] in rig.answers.append($0); unsent.append(brain.answeredDeclined) }
+    func sent(_ id: String) -> Bool { rig.fake.sent.contains { ($0["item"] as? Object)?["call_id"] as? String == id } }
+    try await brain.submit("Send the sample")
+    rig.created("first")
+    try rig.act("send",review:true)
+    await rig.until { sent("send") }
+    try #require(rig.approvals == 1 && brain.refusedCurrent && rig.executed.isEmpty)
+    rig.completed("first")
+    if look {
+        rig.created("check")
+        rig.emit(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"look","call_id":"peek","arguments":"{}"}}"#)
+        await rig.until { sent("peek") }
+        rig.completed("check")
+    }
+    await rig.drain()
+    let creates = rig.creates
+    rig.created("report")
+    rig.reply("report","Nothing was sent.")
+    await rig.drain()
+    #expect(rig.answers == ["Nothing was sent."] && unsent == [true])
+    #expect(rig.creates == creates && rig.executed.isEmpty && rig.approvals == 1)
+    #expect(!rig.fake.rows.contains { $0["type"] as? String == "completion_rejected" })
+    // The next request is an ordinary one, and its answer is the model's own.
+    try await brain.submit("What happened?")
+    rig.created("next")
+    rig.reply("next","You declined it.")
+    await rig.drain()
+    #expect(rig.answers.last == "You declined it." && unsent == [true,false] && rig.executed.isEmpty)
+    await rig.finish()
+}
+
+// The screen is changing throughout. A turn whose only action was declined still ends on its
+// report. An action that did run, before the declined one or after it, keeps its completion check.
+@MainActor @Test(arguments:["declinedOnly","ranBefore","ranAfter"])
+func onlyWorkThatRanIsCheckedAfterADecline(order: String) async throws {
+    let fake = Playback()
+    var answers = [String](), unsent = [Bool](), ran = 0, asked = 0, marks = 0
+    var brain: LiveBrain!
+    brain = LiveBrain(transport:fake,log:fake,settle:{ false },capture:fake.shot,
+                      execute:{ _,_ in ran += 1; return BatchResult([.ok]) },confirm:{ _ in asked += 1; return false })
+    brain.onAnswer = { answers.append($0); unsent.append(brain.answeredDeclined) }
+    let live = brain!
+    let run = Task { try await live.run {} }
+    defer { fake.close(); live.close(); run.cancel() }
+    func emit(_ event: Object) throws { fake.stream.yield(try JSONSerialization.data(withJSONObject:event)) }
+    func drain() async throws {
+        marks += 1
+        let mark = "test.decline\(marks)"
+        try emit(["type":mark])
+        for _ in 0..<5000 where !fake.rows.contains(where:{ $0["type"] as? String == mark }) { await Task.yield() }
+        for _ in 0..<200 { await Task.yield() }
+    }
+    func act(_ id: String, review: Bool) async throws {
+        try emit(["type":"response.created","response":["id":id]])
+        fake.stream.yield(try playbackAction(id,frame:"f_\(fake.captures)",review:review))
+        for _ in 0..<5000 where !fake.sent.contains(where:{ ($0["item"] as? Object)?["call_id"] as? String == id }) { await Task.yield() }
+        try emit(["type":"response.completed","response":["id":id]])
+        try await drain()
+    }
+    func report(_ id: String, _ text: String) async throws {
+        try emit(["type":"response.created","response":["id":id]])
+        try emit(["type":"response.output_text.done","text":text])
+        try emit(["type":"response.completed","response":["id":id]])
+        try await drain()
+    }
+    var rejected: Int { fake.rows.filter { $0["type"] as? String == "completion_rejected" }.count }
+    try await live.submit("Draft the sample and send it")
+    if order == "ranBefore" { try await act("draft",review:false) }
+    try await act("send",review:true)
+    try #require(asked == 1 && live.refusedCurrent)
+    if order == "ranAfter" { try await act("note",review:false) }
+    try await report("report","Nothing was sent.")
+    if order == "declinedOnly" {
+        #expect(rejected == 0 && answers == ["Nothing was sent."] && unsent == [true] && ran == 0)
+    } else {
+        #expect(rejected == 1 && answers.isEmpty && ran == 1)
+        try await report("again","The draft is typed. Nothing was sent.")
+        // The No still stands either way, so the app reports the declined action itself.
+        #expect(rejected == 1 && answers == ["The draft is typed. Nothing was sent."] && unsent == [true])
+    }
+    #expect(asked == 1)
+}
+
+// A Yes counts toward finishing a declined goal only when every command of the approved action
+// ran. One command done and one skipped reports the review and no completed action.
+@MainActor @Test(arguments:["all","partial","none"])
+func anApprovedActionReportsOnlyWhenAllOfItRan(ran: String) async throws {
+    let results: [CommandResult] = ran == "all" ? [.ok,.ok] : ran == "partial" ? [.ok,.skipped] : [.skipped,.skipped]
+    let fake = Playback()
+    var reviews = 0, complete = 0
+    let live = LiveBrain(transport:fake,log:fake,settle:{ false },capture:fake.shot,
+                         execute:{ _,_ in BatchResult(results) },confirm:{ _ in true })
+    live.onApprovedReview = { reviews += 1 }
+    live.onApprovedEffect = { complete += 1 }
+    let run = Task { try await live.run {} }
+    defer { fake.close(); live.close(); run.cancel() }
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.created","response":["id":"a"]]))
+    let args = #"{"frame_id":"f_\#(fake.captures)","needs_confirmation":true,"commands":[{"do":"wait","ms":90},{"do":"click","x":52,"y":55}]}"#
+    fake.stream.yield(try JSONSerialization.data(withJSONObject:["type":"response.output_item.done","response_id":"a",
+        "item":["type":"function_call","name":"act","arguments":args,"call_id":"a"]]))
+    for _ in 0..<5000 where !fake.sent.contains(where:{ ($0["item"] as? Object)?["call_id"] as? String == "a" }) { await Task.yield() }
+    #expect(fake.rows.contains { $0["type"] as? String == "decision" && $0["allowed"] as? Bool == true })
+    #expect(reviews == 1 && complete == (ran == "all" ? 1 : 0))
+}
+
 // Astra's late-turn trace: the voice claims "Done" 100 ms after the words, and only then do
 // the delegation and its response appear. Neither is a result. The claim is never shown,
 // in any arrival order, and later voice output of the same turn is not shown either.
@@ -5631,4 +5909,184 @@ func pausedStartWithoutSavedRequest(route: String) async throws {
     await rig.drain()
     #expect(shown.isEmpty && rig.executed.count == 1 && rig.answers == ["LIME-872 is in the answer field."])
     await rig.finish()
+}
+
+@MainActor @Test func f746HistoryLimit() async throws {
+    let fake = Playback(), clock = ManualClock()
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:fake)
+    loop.clock = clock
+    loop.tasksEnabled = true
+    var attempts = 0
+    let run = Task {
+        try await loop.sustain(renew:true) { seed in
+            attempts += 1
+            if seed == nil { throw Failure("Backend response input history is limited to 128 items and 4194304 UTF-8 bytes per session.") }
+            return "resumed"
+        }
+    }
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    clock.advance(.seconds(1))
+    do { let verdict = try await run.value; #expect(verdict == "resumed") }
+    catch { print("HISTORY attempts=\(attempts) error=\(error)"); Issue.record("Session lost") }
+}
+
+// A person can speak after seeing the draft, before the next call asks to send.
+// The old reply is still in flight even though the executor is between calls.
+@MainActor @Test(arguments:[" Cancel"," Wait, change the recipient"," . "], [false,true])
+func speechBetweenDraftAndSendRevokesTheOldReview(delta: String, acknowledges: Bool) async throws {
+    let rig = Rig()
+    rig.brain.onSpeechInterruption = { true }
+    rig.emit(#"{"type":"session.started"}"#)
+    rig.heard("Send Jo: Good morning")
+    if acknowledges {
+        await rig.drain()
+        rig.emit(#"{"type":"session.output_transcript.delta","delta":"Got it"}"#)
+        await rig.drain()
+    }
+    rig.delegated("draft")
+    rig.created("draft")
+    try rig.act("type")
+    await rig.until { rig.creates == 1 }
+    rig.completed("draft")
+    rig.created("review")
+    await rig.drain()
+    try #require(rig.executed.count == 1)
+    rig.heard(delta)
+    await rig.drain()
+    try rig.act("send",review:true)
+    rig.completed("review")
+    await rig.drain()
+    if delta == " . " {
+        #expect(rig.approvals == 1 && rig.executed.count == 2)
+    } else {
+        #expect(rig.approvals == 0 && rig.executed.count == 1)
+        await rig.quiet()
+        #expect(rig.state.contains(delta.trimmingCharacters(in:.whitespaces)))
+        rig.created("correction")
+        rig.reply("correction","Nothing sent.")
+        await rig.drain()
+        #expect(rig.answers.last == "Nothing sent.")
+    }
+    await rig.finish()
+}
+
+@MainActor @Test func groupedClicksCannotGoThroughOneReview() async throws {
+    let rig = Rig()
+    try await rig.brain.submit("Send this message")
+    rig.created("review")
+    rig.emit(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"act","call_id":"mixed","arguments":"{\"frame_id\":\"f_1\",\"commands\":[{\"do\":\"click\",\"x\":1,\"y\":2},{\"do\":\"click\",\"x\":3,\"y\":4}],\"needs_confirmation\":true}"}}"#)
+    await rig.until { rig.creates == 2 }
+    #expect(rig.creates == 2 && rig.executed.isEmpty && rig.approvals == 0)
+    await rig.finish()
+}
+
+@MainActor @Test func acknowledgementsCannotKeepDelayingDesktopWork() async throws {
+    let rig = Rig()
+    rig.emit(#"{"type":"session.started"}"#)
+    await rig.until { rig.fake.captures == 1 }
+    rig.heard("Open the report")
+    await rig.drain()
+    rig.clock.advance(.seconds(2))
+    rig.heard(" from yesterday.")
+    await rig.drain()
+    let before = rig.creates
+    for _ in 1...3 {
+        rig.clock.advance(.seconds(1))
+        rig.emit(#"{"type":"session.output_transcript.delta","delta":"Looking…"}"#)
+        await rig.drain()
+    }
+    #expect(rig.creates == before)
+    rig.clock.advance(.seconds(1))
+    await rig.drain()
+    #expect(rig.creates == before + 1)
+    #expect(rig.brain.currentRequest.contains("from yesterday"))
+    await rig.finish()
+}
+
+@MainActor @Test(arguments:[true,false])
+func verifyTypedFieldBeforeFollowingClick(accepted: Bool) async throws {
+    let sink = ClickSink()
+    let screen = DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1)
+    let bridge = ToolBridge(executor:TandemInput.Executor(testSink:sink),layout:{[screen]},front:{1},sendLike:{_ in false})
+    bridge.record(id:"f",mapping:Mapping(shotW:100,shotH:100,display:screen))
+    bridge.insertionCheck = { text in { accepted && text == "ABCD" } }
+    let act = Act(frameID:"f",commands:[.type("ABCD"),.click(x:30,y:50,button:.left,count:1)])
+    let result = await bridge.run(act)
+    #expect(result.posted_characters == 4)
+    #expect(result.results == (accepted ? [.ok,.ok] : [.failed,.skipped]))
+    #expect(sink.events.contains { $0.kind == .mouseDown } == accepted)
+}
+
+@MainActor @Test func hoverCannotRedirectAnApprovedSubmission() async throws {
+    let sink = ClickSink()
+    let screen = DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1)
+    var draft = "Compare the listings."
+    let bridge = ToolBridge(executor:TandemInput.Executor(testSink:sink),layout:{[screen]},front:{1},
+        validate:{ if $0.kind == .mouseMove { draft = "Different draft" } })
+    bridge.assistantComposer = { _ in .init(destination:"Codex",text:draft,assistant:true) }
+    bridge.record(id:"f",mapping:Mapping(shotW:100,shotH:100,display:screen))
+    let act = Act(frameID:"f",commands:[.click(x:30,y:50,button:.left,count:1)])
+    #expect(await bridge.review(act,inspectMessage:true) { _,_ in true } == .approved)
+    let result = await bridge.run(act,confirmed:true)
+    #expect(result.results == [.stale])
+    #expect(sink.events.map(\.kind) == [.mouseMove])
+    #expect(bridge.executor.activations == 0)
+}
+
+@Test func reviewModesAreMutuallyExclusive() throws {
+    func mode(_ flags:String) throws -> Act.ReviewMode? {
+        let json = #"{"frame_id":"f","commands":[{"do":"key","chord":"return"}],"# + flags + "}"
+        return try JSONDecoder().decode(Act.self,from:Data(json.utf8)).review
+    }
+    #expect(try mode(#""review":"routine_send""#) == .routine_send)
+    #expect(try mode(#""review":"explicit""#) == .explicit)
+    #expect(try mode(#""review":"explicit","routine_send":true"#) == .explicit)
+    #expect(try mode(#""review":"routine_send","needs_confirmation":true"#) == .explicit)
+    #expect(try mode(#""review":"other""#) == .explicit)
+    #expect(try mode(#""needs_confirmation":true"#) == .unclassified)
+    #expect(try mode(#""needs_confirmation":false"#) == nil)
+}
+
+@MainActor @Test(arguments:["routine_send","explicit"])
+func aDraftMustExistBeforeItsSendIsReviewed(mode:String) async throws {
+    let rig = Rig()
+    try await rig.brain.submit("Send this message")
+    rig.created("review")
+    rig.emit(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"act","call_id":"combined","arguments":"{\"frame_id\":\"f_1\",\"commands\":[{\"do\":\"type\",\"text\":\"hello\"},{\"do\":\"key\",\"chord\":\"return\"}],\"review\":\"\#(mode)\"}"}}"#)
+    await rig.until { rig.creates == 2 }
+    #expect(rig.creates == 2 && rig.executed.isEmpty && rig.approvals == 0)
+    let result = rig.fake.sent.compactMap { $0["item"] as? Object }.last { $0["call_id"] as? String == "combined" }
+    let text = (result?["output"] as? [Object])?.first?["text"] as? String
+    #expect(text?.contains("Draft first") == true)
+    await rig.finish()
+}
+
+@Test func independentWorkCannotTurnAFailedSubmissionIntoSuccess() {
+    var p = Progress()
+    let send = Act(frameID:"a",commands:[.key(["return"])])
+    p.observe(BatchResult([.failed]),act:send,frame:"b",stable:true,approved:true)
+    let open = Act(frameID:"b",commands:[.openApp("Browser")])
+    #expect(p.refusal(open) == nil)
+    p.observe(BatchResult([.ok]),act:open,frame:"c",stable:true)
+    #expect(p.problem != nil)
+}
+
+@MainActor @Test func priorDeliveryStaysSearchableOutsideNewRequestContext() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tandem-past-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let store = try MemoryStore(directory:folder,enabled:true)
+    try store.remember("Prefer short replies",origin:.user,session:"earlier")
+    let old = try #require(store.begin("Send Robin the muffin PDF request",session:"earlier"))
+    store.finish(old,reason:.success,summary:"Sent the muffin request")
+    let loop = Loop(executor:TandemInput.Executor(testSink:ClickSink()),log:Playback())
+    loop.memory = store
+    let backend = try #require((loop.configuration["delegation"] as? Object)?["responses"] as? Object)
+    let text = try #require(backend["instructions"] as? String)
+    #expect(text.contains("Prefer short replies"))
+    #expect(!text.contains("muffin"))
+    let found = MemoryTools(store:store,session:"now").handle("recall",arguments:#"{"query":"muffin","history":true}"#)
+    let task = try #require((found["tasks"] as? [Object])?.first)
+    #expect(task["id"] as? String == old)
+    #expect(task["summary"] as? String == "Sent the muffin request")
+    #expect(found["authority"] as? String == "none")
 }

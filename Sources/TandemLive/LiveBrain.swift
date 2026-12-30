@@ -28,7 +28,7 @@ public final class LiveBrain: Brain {
     private let log: any SessionLog
     private let capture: () throws -> Snapshot
     private let execute: (Act, Bool) async throws -> BatchResult
-    private let confirm: (String) async -> Bool
+    private let review: (String) async -> ToolBridge.Review
     private let settle: () async throws -> Bool
     private var progress = Progress()
     private var nextTurn = false
@@ -52,13 +52,35 @@ public final class LiveBrain: Brain {
     public var onVoiceReply: ((String) -> Void)?
     private var hearing = false
     private var spoken = ""
+    package var onRecovery: ((String) -> Void)?
     public var onAct: (() -> Void)?
+    public private(set) var actionPhrase = ""
+    static func phrase(for arguments: String) -> String {
+        let data = Data(arguments.utf8)
+        if let fields = try? JSONSerialization.jsonObject(with:data) as? Object,
+           let status = fields["status"] as? String {
+            let words = status.split(whereSeparator: \.isWhitespace).joined(separator:" ")
+            if !words.isEmpty && words.count <= 58 { return words }
+        }
+        guard let act = try? JSONDecoder().decode(Act.self,from:data) else { return "Checking the screen" }
+        switch act.commands.last ?? nil {
+        case .openApp(let name): return "Opening " + String(name.prefix(40))
+        case .type: return "Entering text"
+        case .click: return "Selecting a control"
+        case .scroll: return "Scrolling"
+        case .key: return "Using the keyboard"
+        case .wait: return "Waiting for the screen to update"
+        case nil: return "Checking the screen"
+        }
+    }
     public var onResumeSpeech: (() -> Bool)?
 
     // A takeover ends the right to act on any previous frame. The transport,
     // conversation, call deduplication and session log live until explicit Stop.
     public private(set) var paused = false
-    private var epoch = 0
+    private var requests = ResponseLedger()
+    private var epoch: Int { requests.epoch }
+    private var creates: Int { requests.creates }
     private var awaitingTurn = false
     private var turnRead = false   // Words that will end awaitingTurn are queued.
     private var latestFrame: String?
@@ -105,7 +127,7 @@ public final class LiveBrain: Brain {
     }
     private static let speechQuiet = Duration.seconds(2)
     // A spoken request that Live answered itself, or ignored, without handing it to the
-    // desktop assistant. Nothing was done for it. Once the words and any voice reply have
+    // desktop assistant. Nothing was done for it. Once the user has
     // been quiet this long, Tandem hands the words over itself, once. In live runs Live's
     // own delegation followed the last word within one second.
     package static let handoffQuiet = Duration.seconds(4)
@@ -140,12 +162,13 @@ public final class LiveBrain: Brain {
         onSpokenRequest?(heard.turn,log.safe(words.trimmingCharacters(in:.whitespacesAndNewlines)))
     }
     // The tail was a request of its own. The one before it keeps only its own words.
-    private func splitHeard() {
-        guard Self.hasWords(heard.tail) else { return }
+    @discardableResult private func splitHeard() -> Bool {
+        guard Self.hasWords(heard.tail) else { return false }
         let tail = heard.tail
         heard.tail = ""
         reportHeard()
         hearRequest(tail,new:true)
+        return true
     }
     // Spoken while a typed request or a watch check was running, and never handed over.
     private func claimHeard() { if !Self.hasWords(heard.words) { splitHeard() } }
@@ -174,7 +197,7 @@ public final class LiveBrain: Brain {
     private func selectResponse(_ id: String?) {
         if let old = responseID, old != id {
             retired.insert(old)
-            if let id, announced.contains(id) { lingering = old }
+            if let id, requests.announced.contains(id) { lingering = old }
         }
         responseID = id
     }
@@ -190,35 +213,21 @@ public final class LiveBrain: Brain {
     }
     // A quiet recheck keeps the request, whereas an explicit follow-up
     // displaces it even if the old response has not been assigned an ID yet.
-    private var requestRevision = 0
-    // heard: the user spoke after this create.
-    // replacement: a silence retry, sent in place of earlier creates of its turn.
-    private struct Pending {
-        let epoch: Int, request: Int, serial: Int, replacement: Bool
-        let continuing: Bool       // Follows a tool result, which Live never delegates.
-        let sent: ContinuousClock.Instant
-        var heard = false
-    }
-    private var creates = 0
+    private var requestRevision: Int { requests.revision }
+    private var typedRevision: Int?
     private var horizon = 0         // Newest create when the current response began.
-    private var ambiguous = false   // Creates were collapsed, so late answers have no entry.
     // The reply that seems to answer a create after a tool result, and the newest such create whose
     // reply completed. The service also starts responses for speech, and its words can trail them.
     // So a completed reply proves receipt only if the connection ends with no sign of speech.
     private var reply: (id: String, serial: Int)?
     private var answered = 0, spoke = false
-    private var awaitingIDs = [Pending]()
-    private var claims = [String:Pending]()   // Delegated, but not created yet.
-    private var pairs = [String:Bool]()       // Every known ID, true if a client create asked for it.
-    private var announced = Set<String>()
-    private var unnamedSpeech = false
     private var wordsHeard = false            // Since the last spoken turn, recovery or typed request.
     private var wordless = Set<String>()      // Delegated with nothing said and nothing asked.
     private var early: String?                // The newest of them, until its response begins.
     private var overtaken = Set<String>()     // Began for a request that a newer one had replaced.
     private var cancelledResponses = Set<String>()
     private var cancelledAt: ContinuousClock.Instant?
-    private var cancellationEvents = Set<String>()
+    var onResponseRetired: ((String) -> Void)?
     public var currentRequest: String { log.safe(taskText) }
 
     @discardableResult public func pause(reason: String = "user_input") throws -> String {
@@ -229,7 +238,7 @@ public final class LiveBrain: Brain {
         cancelRecovery(reason)
         endWatch(reason)
         settledFrame = nil
-        epoch += 1
+        requests.interrupt()
         paused = true
         awaitingTurn = true
         turnRead = false
@@ -241,7 +250,6 @@ public final class LiveBrain: Brain {
             let text = interruptedText()
             typed = text.isEmpty ? nil : (text.count,String(text.suffix(Self.typedTail)))
         }
-        unnamedSpeech = false
         if reason != "speech" { early = nil }
         delegated = false
         queuedTools.removeAll()
@@ -275,8 +283,8 @@ public final class LiveBrain: Brain {
         progress = Progress()
         activeTool?.cancel()
         if !keepResponse {
-            try cancelResponse()
-            for id in announced { try cancelResponse(id) }
+            retireResponse()
+            for id in requests.announced { retireResponse(id) }
         }
         if let id = pendingCall { try interrupt(id,reason:reason) }
         return pausedTask ?? ""
@@ -317,7 +325,7 @@ public final class LiveBrain: Brain {
     package var unsentRequests: [String] { unsent.map(\.text) }
     package func carry(_ requests: [String]) {
         for request in requests {
-            requestRevision += 1
+            self.requests.beginRequest()
             unsent.append((requestRevision,request))
         }
     }
@@ -357,7 +365,7 @@ public final class LiveBrain: Brain {
     private func handOver() async {
         guard !closed, !paused, handoffPending else { return }
         // Other work is under way. Ask once it has ended.
-        guard responseID == nil, announced.isEmpty, !toolOutstanding, activeTool == nil else { armHandoff(); return }
+        guard responseID == nil, requests.announced.isEmpty, !toolOutstanding, activeTool == nil else { armHandoff(); return }
         let words = unhanded.trimmingCharacters(in:.whitespacesAndNewlines), direct = withheld
         handing = handoff
         defer { handing = nil }
@@ -406,6 +414,20 @@ public final class LiveBrain: Brain {
         let words = Self.hasWords(delta)
         if words && (speech?.request != nil || speech?.winner != nil) { speech?.locked = false }
         guard speech?.settled == false, words || speechPending else { return }
+        // A reply to the last recovery cannot know the new words. Revoke
+        // it before it can act, even if it can still name the current frame.
+        // Leave a fresh spoken delegation alone. Its transcript can trail it.
+        if words, speech?.request != nil, speech?.waiting == false,
+           !paused, !toolOutstanding, !confirming,
+           responseID.map({ requests.matched($0) == true || cancelledResponses.contains($0) }) ?? true {
+            silence?.cancel()
+            requests.beginRequest()
+            if let responseID {
+                retired.insert(responseID)   // Even a Stop would belong to the old words.
+                retireResponse(responseID)
+            }
+            speech?.waiting = true
+        }
         speech?.words = keep(heard + delta)
         guard words, speech?.waiting == true else { return }
         if quietSpeech == nil { log.write("local",["type":"speech_recovery","state":"armed"]) }
@@ -428,7 +450,7 @@ public final class LiveBrain: Brain {
             try await picture()
             // The interrupted response keeps its unnamed output but loses its rights.
             if let responseID { retired.insert(responseID) }
-            requestRevision += 1
+            if speech?.request == nil { requests.beginRequest() }
             awaitingTurn = false
             nextTurn = false
             onSpeech?()
@@ -451,7 +473,7 @@ public final class LiveBrain: Brain {
         var state = "The user spoke and the action was interrupted. Characters posted: \(speech.posted). "
         if speech.touched { state += "Then the user used the Mac, and input is now quiet. Keep all user edits. " }
         if !words.isEmpty { state += "The user's new request\(speech.complete ? "" : " so far"), in their words: “\(quoted(words))” " }
-        state += "Act on those words. Continue earlier work only if they ask for it. If they ask to stop, call stop. If they are unclear, ask. Check this new frame. No prior approval carries over."
+        state += "If they ask to stop, call stop. Honor a pause, refusal or replacement immediately. For a question or aside, answer briefly and continue unfinished work. Apply corrections and preserve unaffected tasks. If unclear, ask before acting. Verify prior effects on the new frame. No prior approval carries over."
         return ["previous_request":quoted(speech.goal ?? ""), "posted_characters":speech.posted,
                 "current_request":quoted(speech.complete ? words : log.safe(taskText)), "state":state]
     }
@@ -459,9 +481,9 @@ public final class LiveBrain: Brain {
     // One response answers a spoken turn. A late delegation, a duplicate or an
     // answer to a replaced create must not act as well. Responses to the
     // winner's own tool results are matched to newer creates and pass.
-    private func losesTurn(_ id: String, _ issued: Pending?) -> Bool {
+    private func losesTurn(_ id: String, _ issued: ResponseLedger.Pending?) -> Bool {
         guard let turn = speech, turn.locked else { return false }
-        if let issued, !isCurrent(issued) { return false }
+        if let issued, !requests.isCurrent(issued) { return false }
         guard let winner = turn.winner else {
             cancelRecovery("response")
             speech?.winner = id
@@ -522,7 +544,7 @@ public final class LiveBrain: Brain {
         log.write("local",["type":"request_stalled","call_id":call.id])
         onRequestStop?()
         try interrupt(call.id,reason:"no_progress")
-        try cancelResponse()
+        retireResponse()
         stalledWindows = 0
         requestCalls = 0
         checkpointDue = false
@@ -538,12 +560,13 @@ public final class LiveBrain: Brain {
     public var onStalled: (() -> Void)?
     static let checkpointNote = "Checkpoint: this request has used many tool calls. Check this frame, say in one line what is finished and what remains, then continue with what remains. Do not repeat finished work."
 
-    private func cancelResponse(_ named: String? = nil) throws {
+    // Live rejects response.cancel. Keep consuming the stream and ignore stale
+    // actions and replies by response ID, even after the next turn starts.
+    private func retireResponse(_ named: String? = nil) {
         guard let id = named ?? responseID, cancelledResponses.insert(id).inserted else { return }
         cancelledAt = clock.now
-        let token = UUID().uuidString
-        cancellationEvents.insert(token)
-        try send(["type":"response.cancel", "event_id":token, "response_id":id])
+        log.write("local",["type":"response_retired","response_tag":Self.tag(id)])
+        onResponseRetired?(id)
     }
 
     // Return one terminal result, without capturing the user's desktop or
@@ -588,16 +611,20 @@ public final class LiveBrain: Brain {
         // Typed words replace the spoken ones, including in the note.
         if speech?.settled == false { speech?.words = request; speech?.complete = true }
         else { speech = nil }
-        requestRevision += 1
+        requests.beginRequest()
         wordsHeard = false
         early = nil
-        selectResponse(nil)
+        // An unasked response the service would not cancel may still be running. Until it ends,
+        // output that names no response is its own and stays dropped. It is never this request's.
+        if let running = responseID, unasked.contains(running), cancelledResponses.contains(running) {}
+        else { selectResponse(nil) }
         followUpDuringTool = false
         delegated = false
         interruptedSpeechEpoch = nil
         baseline = postingCounts()
         taskText = request
         let revision = requestRevision
+        typedRevision = revision
         unsent.append((revision,request))
         takeover = nil
         typed = nil
@@ -621,25 +648,48 @@ public final class LiveBrain: Brain {
     }
     public var events: AsyncStream<Data> { transport.events }
 
-    public init(transport: any Brain, log: any SessionLog,
+    public convenience init(transport: any Brain, log: any SessionLog,
                 silenceDelay: Duration = .seconds(20),
                 settle: @escaping () async throws -> Bool = { true },
                 capture: @escaping () throws -> Snapshot,
                 execute: @escaping (Act, Bool) async throws -> BatchResult,
                 confirm: @escaping (String) async -> Bool) {
+        self.init(transport:transport,log:log,silenceDelay:silenceDelay,settle:settle,capture:capture,execute:execute,
+                  review:{ await confirm($0) ? .approved : .declined })
+    }
+
+    package init(transport: any Brain, log: any SessionLog,
+                silenceDelay: Duration = .seconds(20),
+                settle: @escaping () async throws -> Bool = { true },
+                capture: @escaping () throws -> Snapshot,
+                execute: @escaping (Act, Bool) async throws -> BatchResult,
+                review: @escaping (String) async -> ToolBridge.Review) {
         self.silenceDelay = silenceDelay
         self.transport = transport
         self.log = log
         self.settle = settle
         self.capture = capture
         self.execute = execute
-        self.confirm = confirm
+        self.review = review
     }
 
     public func connect(key: String) async throws { try await transport.connect(key: key) }
+    // The backend counts delegated messages and tool results independently of the video stream.
+    // Leave headroom for in-flight replies, seeds and inputs the service adds itself.
+    package private(set) var history = BackendHistory()
+    package var rotateHistory = false
+    package var needsContinuation: Bool { !hostTurn && !paused && !confirming && !refusedCurrent && owed }
+    package func continueWork() throws {
+        guard idle, !refusedCurrent, unsent.isEmpty else { return }
+        owed = true
+        try message("Continue the interrupted task using the current screenshot and task progress. Verify any prior effect first. Do not repeat a submission.")
+        try respond()
+    }
+
     public func send(_ event: Object) throws {
         guard !closed else { throw CancellationError() }
         try transport.send(event)
+        history.record(event)
     }
     public func close() {
         guard !closed else { return }
@@ -661,6 +711,7 @@ public final class LiveBrain: Brain {
 
     public func text(_ request: String) throws {
         try message(request)
+        owed = true
         try respond()
     }
 
@@ -671,8 +722,7 @@ public final class LiveBrain: Brain {
 
     private func respond(replacing: Bool = false, continuing: Bool = false) throws {
         try send(["type": "response.create", "event_id": UUID().uuidString])
-        creates += 1
-        awaitingIDs.append(Pending(epoch:epoch,request:requestRevision,serial:creates,replacement:replacing,continuing:continuing,sent:clock.now))
+        requests.issue(replacing:replacing,continuing:continuing,at:clock.now)
         if !continuing, speech?.winner == nil { speech?.request = creates }
         onResponseActivity?(true)
     }
@@ -688,41 +738,12 @@ public final class LiveBrain: Brain {
         log.write("receive",row)
     }
 
-    private func isCurrent(_ entry: Pending) -> Bool {
-        entry.epoch == epoch && entry.request == requestRevision
-    }
-
-    // Some creates are never answered, and a leftover entry would shift every
-    // later pairing. Drop one only when its own turn was answered: by a response
-    // to its retry, or by an accepted tool call. Entries from an earlier epoch or request
-    // stay, so their responses are still recognised and retired.
-    private func collapse(through serial: Int) {
-        let before = awaitingIDs.count
-        awaitingIDs.removeAll { isCurrent($0) && ($0.serial <= serial || $0.replacement) }
-        if awaitingIDs.count < before { ambiguous = true }
-    }
-
-    // Live delegates a typed create too, before that response is created. The
-    // event does not say whether text or speech caused it. Words heard since the
-    // create mean speech: leave the entry for the create's own response.
-    private func pairDelegation(_ id: String?) -> Bool {
-        if let id, let known = pairs[id] { return known }
-        let spoken = awaitingIDs.contains(where:\.heard)
-        if spoken {
-            for i in awaitingIDs.indices { awaitingIDs[i].heard = false }
-            if id == nil { unnamedSpeech = true }
-        }
-        guard let id else { return false }
-        announced.insert(id)
-        if !spoken, !awaitingIDs.isEmpty { claims[id] = awaitingIDs.removeFirst() }
-        pairs[id] = claims[id] != nil
-        return claims[id] != nil
-    }
-
+    // Responses Live started with nothing said, from their start to their end.
+    private var unasked = Set<String>()
     // Live can delegate again with nothing said. Without words or a client
     // create there is no request, so the response may not act, answer or stop.
     private func retireWordless(_ id: String) {
-        pairs[id] = false
+        requests.ignore(id)
         retired.insert(id)
         wordless.insert(id)
         early = id
@@ -739,30 +760,20 @@ public final class LiveBrain: Brain {
         wordsHeard = false
         wordless.remove(id)
         retired.remove(id)
-        announced.insert(id)
+        requests.restore(id)
         cancelRecovery("delegation")
         followUpDuringTool = working && responseID != id
         selectResponse(id)
-    }
-
-    private func pairResponse(_ id: String) -> Pending? {
-        announced.remove(id)
-        var entry = claims.removeValue(forKey:id)
-        if entry == nil, pairs[id] == nil {
-            if !unnamedSpeech, !awaitingIDs.isEmpty { entry = awaitingIDs.removeFirst() }
-            unnamedSpeech = false
-            pairs[id] = entry != nil
-        }
-        if let entry, isCurrent(entry), let retry = awaitingIDs.last(where:{ $0.replacement && isCurrent($0) }) {
-            collapse(through:retry.serial)
-        }
-        return entry
     }
 
     // Arm only after returning a tool result or a recheck. The previous response's
     // completion is bookkeeping. The next one's creation disarms it: a slow
     // response still needs the frame it was given.
     private func requestAfterResult(_ id: String, continuing: Bool = true) throws {
+        // Safe boundary after the result has been recorded. Do not cut through a command.
+        if rotateHistory && continuing && history.urgent && !confirming && !hearing && !speechPending && !handoffPending {
+            throw BackendHistory.Rollover()
+        }
         try respond(continuing:continuing)
         askAgain(after:silenceDelay,["type":"silence_retry", "call_id":id])
     }
@@ -783,6 +794,7 @@ public final class LiveBrain: Brain {
             // Newer words, or a response that began meanwhile, take its place.
             guard note == nil || self.stillUnanswered(request) else { return }
             self.log.write("local", row)
+            if self.speechPending { self.onRecovery?("Rechecking the screen…") }
             let turn = self.epoch
             do {
                 if self.takeover != nil || note != nil { try await self.picture() }
@@ -793,7 +805,10 @@ public final class LiveBrain: Brain {
                 try self.respond(replacing:true)
                 try await clock.sleep(until:clock.now + self.silenceDelay)
                 // Neither create was answered. Let the idle rules apply again.
-                if !Task.isCancelled, self.responseID.map(self.retired.contains) ?? true { self.onResponseActivity?(false) }
+                if !Task.isCancelled, self.responseID.map(self.retired.contains) ?? true {
+                    if self.speechPending { self.onRecovery?("Still waiting for a desktop response…") }
+                    self.onResponseActivity?(false)
+                }
             } catch where Task.isCancelled || turn != self.epoch { return }
             catch {
                 self.log.write("local", ["type":"retry_error", "reason":self.log.safe(String(describing:error))])
@@ -803,7 +818,7 @@ public final class LiveBrain: Brain {
     }
 
     private func stillUnanswered(_ request: Int) -> Bool {
-        !paused && !awaitingTurn && request == requestRevision && awaitingIDs.contains(where:isCurrent)
+        !paused && !awaitingTurn && request == requestRevision && requests.hasCurrent
     }
 
     nonisolated static func requiresConfirmation(_ chord: [String]) -> Bool {
@@ -813,7 +828,7 @@ public final class LiveBrain: Brain {
 
     private func picture(_ call: Call? = nil, result: BatchResult = BatchResult([]),
                          act: Act? = nil, approved: Bool = false, initial: Bool = false,
-                         seen: ScreenChange? = nil, watchEdit: Typed? = nil) async throws {
+                         seen: ScreenChange? = nil, watchEdit: Typed? = nil, declined: Bool = false) async throws {
         let turn = epoch
         try checkTurn(turn)
         // A watch has just sampled the screen. Capture before anything else runs.
@@ -824,8 +839,12 @@ public final class LiveBrain: Brain {
         let commands = act?.commands
         let shot = try capture()
         var payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(result)) as! Object
-        progress.observe(result, act: act, frame: shot.frame.id, stable: stable,
-                         approved: approved, look: call?.name == "look")
+        // A declined review ran nothing, so there is no result of Tandem's to check. What was
+        // last seen of earlier work still stands.
+        if !declined {
+            progress.observe(result, act: act, frame: shot.frame.id, stable: stable,
+                             approved: approved, look: call?.name == "look")
+        }
         payload["screen_changing"] = !stable
         payload["change"] = seen?.outcome.rawValue
         if repetitions.record(commands, screen: shot.fingerprint) {
@@ -896,7 +915,7 @@ public final class LiveBrain: Brain {
             return nil
         }
         // In a turn the app started, only the screenshot sent with the wake may be acted on.
-        if (epoch > 0 || ambiguous || watched || hostTurn) && call.name == "act" &&
+        if (epoch > 0 || requests.ambiguous || watched || hostTurn) && call.name == "act" &&
             (latestFrame == nil || call.action?.frame_id != latestFrame) {
             try interrupt(call.id, reason:"stale_frame")
             try requestAfterResult(call.id)
@@ -908,7 +927,7 @@ public final class LiveBrain: Brain {
         takeover = nil
         typed = nil
         speech?.settled = true
-        collapse(through:horizon)
+        requests.collapse(through:horizon)
         delegated = true
         interruptedSpeechEpoch = nil
         let turn = epoch, request = requestRevision
@@ -923,7 +942,10 @@ public final class LiveBrain: Brain {
         // A screen inspection starts desktop work even before the first edit.
         // Keep the action count limited to actual act calls.
         if call.name == "act" { acts += 1; settledFrame = nil }
-        if call.name == "act" || call.name == "look" { onAct?() }
+        if call.name == "act" || call.name == "look" {
+            actionPhrase = log.safe(Self.phrase(for:call.arguments))
+            onAct?()
+        }
         do {
             let work = Task {
                 try checkTurn(turn)
@@ -935,6 +957,8 @@ public final class LiveBrain: Brain {
         } catch where epoch != turn && !closed {
             // pause() already returned the interrupted output for this call.
             return nil
+        } catch let rollover as BackendHistory.Rollover {
+            throw rollover
         } catch {
             log.write("local", ["type": "tool_error", "call_id": call.id,
                                 "reason": log.safe(String(describing: error))])
@@ -990,6 +1014,14 @@ public final class LiveBrain: Brain {
                 }
             } else { try await picture(call) }
         } else if call.name == "act", let act = try? JSONDecoder().decode(Act.self, from: Data(call.arguments.utf8)) {
+            // A look can supply evidence, but only the user can answer a question.
+            if pendingQuestion != nil {
+                let held = BatchResult(Array(repeating:.skipped,count:act.commands.count),
+                                       note:"Leave the draft untouched. Wait for a new user instruction.")
+                try await picture(call,result:held,act:act,declined:true)
+                try requestAfterResult(call.id)
+                return nil
+            }
             if let reason = progress.refusal(act) {
                 let denied = BatchResult(Array(repeating: .stale, count: max(1, act.commands.count)), note: reason)
                 try await picture(call, result: denied, act: act)
@@ -997,32 +1029,85 @@ public final class LiveBrain: Brain {
                 return nil
             }
             var approved = false
-            let fields = try JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? Object
-            let risky = fields?["needs_confirmation"] as? Bool == true || act.commands.contains {
+            let risky = act.review != nil || act.commands.contains {
                 guard case .key(let chord) = $0 else { return false }
                 return Self.requiresConfirmation(chord)
             }
+            if risky && act.multipleClicks {
+                let denied = BatchResult(Array(repeating:.invalid,count:act.commands.count),
+                                         note:"An action requiring review must be separate. No clicks ran.")
+                try await picture(call,result:denied,act:act)
+                try requestAfterResult(call.id)
+                return nil
+            }
             var result = risky ? BatchResult([.confirm]) : try await execute(act, false)
             try checkTurn(turn)
+            if result.results.contains(.confirm), act.combinesDraftAndSubmit {
+                let split = BatchResult(Array(repeating:.skipped,count:act.commands.count),
+                    note:"Nothing ran. Draft first. Check the new frame and request the submission separately.")
+                try await picture(call,result:split,act:act)
+                try requestAfterResult(call.id)
+                return nil
+            }
             if result.results.contains(.confirm), refusedRevision == requestRevision, !endOnRefusal {
                 // The user already said no in this request. Never ask twice or try another way.
                 log.write("local", ["type": "decision", "allowed": false, "call_id": call.id, "repeat": true])
-                try await picture(call, result: Self.denied(act), act: act)
+                try await picture(call, result: Self.denied(act), act: act, declined: true)
+                try requestAfterResult(call.id)
+                return nil
+            }
+            if result.results.contains(.confirm), let reason = reviewGate?() {
+                // Nothing is shown to the user and nothing runs. The model can name the task and send it again.
+                log.write("local", ["type": "review_withheld", "call_id": call.id])
+                invalidReview = nil
+                withheldRevision = requestRevision
+                let held = BatchResult(Array(repeating: .stale, count: max(1, act.commands.count)), note: reason)
+                try await picture(call, result: held, act: act, declined: true)
                 try requestAfterResult(call.id)
                 return nil
             }
             if result.results.contains(.confirm) {
+                invalidReview = nil
+                withheldRevision = nil   // The action reached the user. Their answer is what counts now.
                 log.write("local", ["type": "needs_confirmation", "call_id": call.id])
                 cancelRecovery("confirmation")
                 confirming = true
                 defer { confirming = false }
                 // Never ask about a redacted substitute and execute different text.
-                let allowed: Bool
-                if log.safe(call.arguments) == call.arguments { allowed = await confirm(call.arguments) }
-                else { allowed = false }
+                defer { onApprovedBatchEnd?() }
+                let decision: ToolBridge.Review
+                if log.safe(call.arguments) == call.arguments { decision = await review(call.arguments) }
+                else { decision = .declined }
                 try checkTurn(turn)
-                log.write("local", ["type": "decision", "allowed": allowed, "call_id": call.id])
-                guard allowed, !closed else {
+                log.write("local", ["type": "decision", "allowed": decision == .approved, "call_id": call.id])
+                if decision == .alreadyAttempted {
+                    let held = BatchResult(Array(repeating:.skipped,count:act.commands.count),
+                        note:"This exact submission was already dispatched or is unconfirmed. Inspect the destination for a receipt. Do not submit it again. If delivery remains uncertain, explain the duplicate risk and ask before a new attempt.")
+                    try await picture(call,result:held,act:act,declined:true)
+                    try requestAfterResult(call.id)
+                    return nil
+                }
+                if case .invalidated(let change) = decision, !closed {
+                    withheldRevision = requestRevision
+                    invalidReview = change
+                    onInvalidatedReview?()
+                    let note: String
+                    switch change {
+                    case .countdown, .scope, .intent:
+                        note = change.message + " Leave the field untouched. Do not retry this submission in this turn."
+                    case .originWindow:
+                        note = change.message + " Recheck the user's requested scope. If they required the original window, return there or ask if uncertain. If they requested a new destination, verify it on the current screen and correct window_only. Never repeat the unchanged action."
+                    case .differentText, .conversation, .unreadable:
+                        note = change.message + " Inspect the new screen. Correct the specific mismatch before retrying. Do not repeat the same action or append another copy. Continue independent work."
+                    default:
+                        note = change.message + " Check the new screen. If the same requested draft and destination are verified, try the routine send again. Never transfer approval to a different target."
+                    }
+                    let held = BatchResult(Array(repeating:.stale,count:act.commands.count), note:note)
+                    try await picture(call, result: held, act: act, declined: true)
+                    try requestAfterResult(call.id)
+                    return nil
+                }
+                guard decision == .approved, !closed else {
                     guard !endOnRefusal, !closed else {
                         // A harness run ends here. Do not send another image or wait for a reply.
                         close()
@@ -1031,13 +1116,14 @@ public final class LiveBrain: Brain {
                     // The effect is denied for the rest of this request. The conversation goes on.
                     refusedRevision = requestRevision
                     onRefused?()
-                    try await picture(call, result: Self.denied(act), act: act)
+                    try await picture(call, result: Self.denied(act), act: act, declined: true)
                     try requestAfterResult(call.id)
                     return nil
                 }
                 approved = true
-                defer { onApprovedBatchEnd?() }
+                onApprovedReview?()
                 result = try await execute(act, true)
+                if !result.results.isEmpty, result.results.allSatisfy({ $0 == .ok }) { onApprovedEffect?() }
                 try checkTurn(turn)
             }
             completedCommands += result.results.filter { $0 == .ok }.count
@@ -1101,7 +1187,40 @@ public final class LiveBrain: Brain {
     // The user declined an action in the request that is running now.
     public var refusedCurrent: Bool { refusedRevision == requestRevision }
     private var refusedRevision: Int?
+    package var onInvalidatedReview: (() -> Void)?
+    private var invalidReview: ToolBridge.Review.Change?
+    package var invalidReviewMessage: String? { invalidReview?.message }
+    package var pendingQuestion: ToolBridge.Review.Change? {
+        guard !hostTurn, withheldCurrent, let invalidReview,
+              [.intent,.scope,.countdown].contains(invalidReview) else { return nil }
+        return invalidReview
+    }
+    package func carryQuestion(_ reason: ToolBridge.Review.Change) {
+        invalidReview = reason
+        withheldRevision = requestRevision
+    }
     public var onRefused: (() -> Void)?
+    // An action of this request was held back before review and has not been reviewed since.
+    private var withheldRevision: Int?
+    public var withheldCurrent: Bool { withheldRevision == requestRevision }
+    public private(set) var answeredWithheld = false
+    public static let withheldAnswer = "One action in this request needs your approval and was not shown to you, because it was not tied to one of the open tasks. It did not run. Ask again if you still want it."
+    // Asked before a review is shown. A reason holds the action back unreviewed and unrun.
+    public var reviewGate: (() -> String?)?
+    // The review cleared one specific action, before anything runs. Then: every
+    // command of that approved action ran. A partial or interrupted batch does not report.
+    public var onApprovedReview: (() -> Void)?
+    public var onApprovedEffect: (() -> Void)?
+    // True while onAnswer runs for a request in which the user declined an action. The No holds
+    // for the whole request, through any other work, so the app reports that one outcome in its
+    // own words: the model's sentence cannot turn a declined action into a finished one. The
+    // words name only the declined action. They say nothing about work that did run.
+    public private(set) var answeredDeclined = false
+    public static let declinedAnswer = "The reviewed action was cancelled."
+    // Live delegated new words of the user's as a request of their own while earlier work was
+    // open. The app drops a standing No with it. Nothing else lifts one: not words that stay in
+    // the running request, a repeated delegation, a revised task, a retry or a new connection.
+    public var onNewRequest: (() -> Void)?
     // A new connection inherits a No given on the old one. It holds until the user
     // types or speaks a new request, exactly as on the connection where it was given.
     public func carryRefusal() { refusedRevision = requestRevision }
@@ -1111,7 +1230,7 @@ public final class LiveBrain: Brain {
         guard !closed, !paused else { return }
         // Counted as a takeover, so the first screenshot carries the earlier request
         // and only frames taken after the resume can be acted on.
-        epoch += 1
+        requests.interrupt()
         paused = true
         awaitingTurn = true
         latestFrame = nil
@@ -1151,7 +1270,7 @@ public final class LiveBrain: Brain {
     public var idle: Bool { !closed && started && !paused && resting }
     private var resting: Bool {
         !awaitingTurn && !toolOutstanding && activeTool == nil
-            && responseID == nil && awaitingIDs.isEmpty && !hearing && !speechPending && !handoffPending
+            && responseID == nil && requests.isEmpty && !hearing && !speechPending && !handoffPending
     }
     // Only a reply that was cancelled or replaced is still due, and it has been silent for the usual
     // time. It may name nothing when it resumes, so it cannot be told from a newer reply on this
@@ -1159,16 +1278,16 @@ public final class LiveBrain: Brain {
     package var stranded: Bool {
         guard started, !closed, !paused, !awaitingTurn, !owed, unsent.isEmpty, !confirming,
               !toolOutstanding, activeTool == nil, !hearing, !speechPending, !handoffPending,
-              responseID != nil || !awaitingIDs.isEmpty else { return false }
+              responseID != nil || !requests.isEmpty else { return false }
         let since = clock.now - silenceDelay
         if let id = responseID {
             guard cancelledResponses.contains(id), let cancelledAt, cancelledAt <= since else { return false }
         }
-        return awaitingIDs.allSatisfy { !isCurrent($0) && $0.sent <= since }
+        return requests.expired(before:since)
     }
     // The user is owed nothing here: no answer, no delegated words and no unsent request.
     // Still readable after the connection ends.
-    package var settled: Bool { resting && announced.isSubset(of:cancelledResponses) && unsent.isEmpty && !owed }
+    package var settled: Bool { resting && requests.announced.isSubset(of:cancelledResponses) && unsent.isEmpty && !owed }
     // The user's newest request has had no answer, spoken reply or Stop yet.
     private var owed = false
     // A check the app started may already have sent its frame. Physical input cancels
@@ -1225,12 +1344,14 @@ public final class LiveBrain: Brain {
         started = true
         log.write("receive", ["type": "session.started"])
         if let expiry = ((event["session"] as? Object)?["expires_at"] ?? event["expires_at"]) as? Double { onExpiry?(expiry) }
-        for message in seed {
-            try send(["type": "response.item.create", "event_id": UUID().uuidString,
-                      "item": ["type": "message", "role": "user",
-                               "content": [["type": "input_text", "text": message]]] as Object])
+        if !seed.isEmpty {
+            // One message with ordered parts preserves the task, instructions
+            // and uncertain effects without spending an item per past turn.
+            let parts = seed.map { ["type":"input_text","text":$0] }
+            try send(["type":"response.item.create","event_id":UUID().uuidString,
+                      "item":["type":"message","role":"user","content":parts] as Object])
+            log.write("local",["type":"seeded","messages":1,"parts":parts.count])
         }
-        if !seed.isEmpty { log.write("local", ["type": "seeded", "messages": seed.count]) }
     }
 
     // The user's Stop control. It ends the current task the way the model's
@@ -1325,8 +1446,15 @@ public final class LiveBrain: Brain {
         // A check can still be waiting for its answer after its tool has returned.
         // Retire that answer before giving the spoken request a user's authority.
         let checking = hostTurn && !marker && interruptedSpeechEpoch == nil
-            && (responseID != nil || !awaitingIDs.isEmpty)
-        let working = !paused && (toolOutstanding || checking)
+            && (responseID != nil || !requests.isEmpty)
+        // Between a successful edit and the next call a person can already see
+        // and correct the draft. Revoke the old response before it opens review.
+        // Treat all new words alike. Let the next turn interpret the correction.
+        // An early voice acknowledgement can set nextTurn while the desktop
+        // response is still owed. Only a result settles that work.
+        let betweenActions = progress.acted && completedCommands > 0 && owed && !hearing
+            && interruptedSpeechEpoch == nil && (responseID != nil || !requests.isEmpty)
+        let working = !paused && (toolOutstanding || checking || betweenActions)
         let delta = marker ? "" : event["delta"] as? String ?? ""
         // An interruption opens its turn below, before its own words are added.
         defer { if !marker { hear(delta) } }
@@ -1343,13 +1471,13 @@ public final class LiveBrain: Brain {
             let restored = early != nil
             hearWords(working:working)
             // Idle speech with no response behind it. Live should delegate it. If it does not, Tandem will.
-            if !restored, !working, !paused, speech?.settled != false, responseID == nil, announced.isEmpty {
+            if !restored, !working, !paused, speech?.settled != false, responseID == nil, requests.announced.isEmpty {
                 if !handoffPending { withheldLogged = false }
                 voiceUnbacked = true
                 unhanded = keep(unhanded + delta)
                 armHandoff()
             }
-            for i in awaitingIDs.indices { awaitingIDs[i].heard = true }
+            requests.heardWords()
             guard working else { return false }
         }
         guard onSpeechInterruption?() == true else { return false }
@@ -1374,7 +1502,15 @@ public final class LiveBrain: Brain {
                     if whole != delta { event["delta"] = whole; outer = event }
                 }
                 if !type.isEmpty && !Self.handled.contains(type) {
-                    log.write("receive",["type":log.safe(type)])
+                    var metadata: Object = ["type":log.safe(type)]
+                    if type == "error", let error = event["error"] as? Object {
+                        if let code = error["code"] as? String,
+                           code.wholeMatch(of:/[a-zA-Z0-9_]{1,64}/) != nil { metadata["code"] = log.safe(code) }
+                        if let message = error["message"] as? String, BackendHistory.exhausted(Failure(message)) {
+                            metadata["history_limit"] = true
+                        }
+                    }
+                    log.write("receive",metadata)
                 }
                 let response = event["response"] as? Object
                 let id = response?["id"] as? String ?? event["response_id"] as? String
@@ -1384,23 +1520,23 @@ public final class LiveBrain: Brain {
                 // text deltas often omit the ID between created and completed.
                 if type == "session.delegation.created" {
                     let delegated = (event["delegation"] as? Object)?["response_id"] as? String
-                    let known = delegated.map { pairs[$0] != nil } ?? false
+                    let known = delegated.map { requests.matched($0) != nil } ?? false
                     if delegated == nil || delegated == reply?.id { spoke = true }
                     if let delegated, !known, let turn = speech, turn.locked, turn.winner != nil,
-                       awaitingIDs.first?.continuing != false {
-                        pairs[delegated] = false
+                       requests.expectsContinuation {
+                        requests.ignore(delegated)
                         logPair(type,delegated,false)
                         retired.insert(delegated)
-                        try cancelResponse(delegated)
+                        retireResponse(delegated)
                         continue
                     }
                     // Live never delegates a create that follows a tool result.
-                    if let delegated, !known, !wordsHeard, awaitingIDs.allSatisfy(\.continuing) {
+                    if let delegated, !known, !wordsHeard, requests.onlyContinuations {
                         logPair(type,delegated,false)
                         retireWordless(delegated)
                         continue
                     }
-                    let matched = pairDelegation(delegated)
+                    let matched = requests.pairDelegation(delegated)
                     logPair(type,delegated,matched)
                     clearHandoff()
                     if !known && !matched {
@@ -1417,15 +1553,20 @@ public final class LiveBrain: Brain {
                 }
                 // A displaced create still has to be cancelled when its response appears.
                 if type == "response.created" || type == "response.in_progress",
-                   let id, retired.contains(id), claims[id] == nil {
+                   let id, retired.contains(id), !requests.claimed(id) {
                     // Attribute the unnamed output that follows, so it is dropped.
-                    let unasked = type == "response.created" && wordless.remove(id) != nil
-                    if unasked {
+                    let unprompted = type == "response.created" && wordless.remove(id) != nil
+                    if unprompted {
                         if early == id { early = nil }
                         logPair(type,id,false)
-                        try cancelResponse(id)
+                        retireResponse(id)
+                        // The service may not honour the cancel. While this response runs, a
+                        // request sent to it can go unanswered. When it ends, that request is
+                        // asked again, as for any response that took a create's place.
+                        overtaken.insert(id)
+                        unasked.insert(id)
                     } else if type == "response.created" { overtaken.insert(id) }
-                    if type == "response.created", cancelledResponses.contains(id), speech != nil || unasked {
+                    if type == "response.created", cancelledResponses.contains(id), speech != nil || unprompted {
                         displaced = responseID
                         responseID = id
                     }
@@ -1433,36 +1574,42 @@ public final class LiveBrain: Brain {
                 }
                 if type == "response.created", let id {
                     // A client create may not have an ID yet at pause time.
-                    let new = pairs[id] == nil || announced.contains(id)
-                    let claimed = claims[id] != nil
-                    let issued = pairResponse(id)
+                    let new = requests.matched(id) == nil || requests.announced.contains(id)
+                    let claimed = requests.claimed(id)
+                    let issued = requests.pairResponse(id)
                     // The service is answering a request that followed a tool result. The channel is
                     // ordered, so it has every earlier message. A delegation's claim, or a create
                     // that was collapsed, leaves open which request this answers.
-                    if let issued, issued.continuing, !claimed, !ambiguous { reply = (id,issued.serial) }
+                    if let issued, issued.continuing, !claimed, !requests.ambiguous { reply = (id,issued.serial) }
                     horizon = creates
-                    logPair(type,id,pairs[id] == true)
+                    logPair(type,id,requests.matched(id) == true)
                     let running = responseID
                     // Do not retire a spoken delegation that is still waiting its turn.
-                    if let next = responseID, announced.contains(next) { responseID = id } else { selectResponse(id) }
+                    if let next = responseID, requests.announced.contains(next) { responseID = id } else { selectResponse(id) }
                     if let issued {
                         if issued.request != requestRevision { retired.insert(id) }
-                        if !isCurrent(issued) { overtaken.insert(id) }
-                        if paused || issued.epoch != epoch || retired.contains(id) { try cancelResponse() }
-                    } else if paused { try cancelResponse() }
+                        if !requests.isCurrent(issued) { overtaken.insert(id) }
+                        if paused || issued.epoch != epoch || retired.contains(id) { retireResponse() }
+                    } else if paused { retireResponse() }
                     if !paused, !retired.contains(id), losesTurn(id,issued) {
+                        // The losing reply consumed a slot, even if Live merged
+                        // the pending continuation into it. Recheck after quiet.
+                        if issued != nil { overtaken.insert(id) }
                         retired.insert(id)
-                        try cancelResponse()
+                        retireResponse()
                         if let running, running != id, !cancelledResponses.contains(running) {
                             retired.remove(running)
                             displaced = running
                         }
                     }
                     // The turn has its response, however slow. Do not ask again.
-                    if new || issued != nil, !paused, !retired.contains(id), !cancelledResponses.contains(id) { silence?.cancel() }
+                    if new || issued != nil, !paused, !retired.contains(id), !cancelledResponses.contains(id) {
+                        silence?.cancel()
+                        if quietSpeech != nil { cancelRecovery("response") }
+                    }
                 } else if type == "response.in_progress", responseID == nil, let id {
                     selectResponse(id)
-                    if paused { try cancelResponse() }
+                    if paused { retireResponse() }
                 }
                 let startsSpeech = try observeSpeech(type,event:event)
                 if Self.speechMarkers.contains(type) {
@@ -1472,12 +1619,12 @@ public final class LiveBrain: Brain {
                 // A delegated response has been announced and has not begun. Unnamed output until then
                 // belongs to the response it displaced, so it cannot act, answer or end in its place.
                 if let old = lingering, type.hasPrefix("response.") {
-                    if id == nil, responseID.map(announced.contains) == true {
+                    if id == nil, responseID.map(requests.announced.contains) == true {
                         if let call = Call(outer), seen.insert(call.id).inserted { try interrupt(call.id,reason:"stale_response") }
                         if Self.terminal.contains(type) { lingering = nil }
                         continue
                     }
-                    if id == old && Self.terminal.contains(type) || responseID.map(announced.contains) != true { lingering = nil }
+                    if id == old && Self.terminal.contains(type) || responseID.map(requests.announced.contains) != true { lingering = nil }
                 }
                 // Live is serial. Unnamed output before the first response to
                 // the words can only be left over from the interrupted one.
@@ -1502,8 +1649,9 @@ public final class LiveBrain: Brain {
                     if type == "response.completed", let reply, reply.id == current,
                        !retired.contains(reply.id), !cancelledResponses.contains(reply.id) { answered = reply.serial }
                     if Self.terminal.contains(type), let current {
+                        unasked.remove(current)
                         retired.insert(current)
-                        announced.remove(current)
+                        requests.end(current)
                         if current == responseID {
                             responseID = displaced.flatMap { retired.contains($0) ? nil : $0 }
                             displaced = nil
@@ -1527,9 +1675,10 @@ public final class LiveBrain: Brain {
                 if handoffPending, type == "response.created" || type.hasPrefix("response.output_text") || Call(outer) != nil {
                     clearHandoff()
                 }
-                // The voice is still answering. A delegation may yet follow it.
+                // Only new user speech extends the quiet period. An ongoing
+                // acknowledgement must not postpone the desktop handoff.
                 let voice = type == "session.output_transcript.delta"
-                if voice, handoffPending { withheld = true; armHandoff() }
+                if voice, handoffPending { withheld = true }
                 // A response for the spoken turn has ended. Its answer is the result from here on.
                 if Self.terminal.contains(type) { voiceUnbacked = false }
                 // The consumer will reject a call that comes before the new turn,
@@ -1538,7 +1687,7 @@ public final class LiveBrain: Brain {
                    call.name == "act" || call.name == "look" {
                     queuedTools.insert(call.id)
                 }
-                queue.yield(Received(outer,epoch:epoch,horizon:horizon,unbacked:voice && voiceUnbacked,spoken:spokenDelegation))
+                queue.yield(Received(outer,epoch:epoch,horizon:horizon,unbacked:voice && (voiceUnbacked || speechPending),spoken:spokenDelegation))
             }
             queue.finish()
         } catch { queue.finish(throwing:error) }
@@ -1554,18 +1703,14 @@ public final class LiveBrain: Brain {
             onResponseActivity?(false)
             if !spoke { onDelivered?(answered) }
         }
+        // Track ownership in consumer order. The reader may already be on
+        // another request when we process the terminal event for this one.
+        var replyRevision: Int?
         for try await packet in queue {
             guard !closed else { break }
             let outer = packet.outer
             let event = outer["type"] as? String == "response.event" ? (outer["event"] as? Object ?? outer) : outer
             if let error = event["error"] as? Object {
-                // A completion can race our cancellation. Ignore only an
-                // error correlated with our own cancelled response.
-                if let token = (error["client_event_id"] ?? event["client_event_id"] ?? error["event_id"]) as? String,
-                   cancellationEvents.remove(token) != nil {
-                    log.write("local",["type":"cancel_rejected","reason":log.safe(error["message"] as? String ?? "")])
-                    continue
-                }
                 throw Failure(log.safe(error["message"] as? String ?? "Live error"))
             }
             if packet.epoch != epoch {
@@ -1629,13 +1774,26 @@ public final class LiveBrain: Brain {
                 continue
             }
             switch type {
+            case "response.created":
+                replyRevision = requestRevision
             case "session.started" where !started:
                 try handshake(event)
                 // Capture.start has already waited for the first complete frame.
                 try await picture(initial:initialFrameReady)
                 try await onReady()
             case "session.delegation.created":
-                if packet.spoken { splitHeard() }
+                // The request's number, the live revision and a standing No move together, once.
+                // The next risky action needs its own review.
+                if packet.spoken, splitHeard(), !paused {
+                    // After a refusal the next action must use only the new
+                    // words. Otherwise keep the existing two-burst transcript.
+                    if refusedCurrent {
+                        speechFragment = heard.words
+                        taskText = speechFragment
+                    }
+                    requests.beginRequest()
+                    onNewRequest?()
+                }
                 // A follow-up delegation may precede its transcript.
                 delegated = !nextTurn && !speechFragment.isEmpty
                 hearing = false
@@ -1671,7 +1829,7 @@ public final class LiveBrain: Brain {
                         spoken = ""
                         hearing = true
                         speechFragment = ""
-                        requestRevision += 1
+                        requests.beginRequest()
                         completedCommands = 0
                     }
                     awaitingTurn = false
@@ -1713,13 +1871,30 @@ public final class LiveBrain: Brain {
                 let response = event["response"] as? Object
                 log.write("receive", ["type": type, "usage": response?["usage"] ?? Object()])
                 guard type == "response.completed" else { throw Failure(type) }
+                let owner = replyRevision
+                replyRevision = nil
+                if !hadTool, hearing, let owner, owner != requestRevision {
+                    // The next utterance has already started. Closing the old
+                    // answer here would drop its first words (including "do not").
+                    if responseID == nil { onResponseActivity?(false) }
+                    answer = nil
+                    continue
+                }
                 if !hadTool {
+                    if speech?.locked == true, speech?.winner != nil {
+                        requests.collapse(through:packet.horizon)
+                    } else {
+                        requests.acceptReply(through:packet.horizon)
+                    }
                     // The reader may already have selected the next response.
                     if responseID == nil { onResponseActivity?(false) }
                     delegated = false
                     hearing = false
                     nextTurn = true
-                    claimHeard()
+                    // After renewal the peer may have no local words for the
+                    // cancelled request. Its final answer must leave overlapping
+                    // speech for the next independent delegation to claim.
+                    if !refusedCurrent { claimHeard() }
                     heard.answered = true
                     // Saying nothing is an answer to speech. Do not ask again.
                     if speech?.settled == false, speech?.winner != nil {
@@ -1729,7 +1904,25 @@ public final class LiveBrain: Brain {
                     }
                 }
                 if !hadTool, let answer {
-                    if !nudged, let problem = progress.problem {
+                    // A declined review is an outcome Tandem already knows, so the answer ends the
+                    // turn. An action that did run in this request still gets its check.
+                    let declined = !hostTurn && refusedCurrent
+                    // A typed follow-up can receive a successful response with
+                    // a blank text item. Only retry an unanswered, tool-free turn.
+                    // Leave silent watch checks and voice handoffs alone.
+                    let blank = typedRevision == requestRevision && owed && !hostTurn && !declined &&
+                        !withheldCurrent && !progress.acted && requestCalls == 0 &&
+                        answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+                    let check: String?
+                    if !hostTurn && withheldCurrent {
+                        let reason: String = invalidReviewMessage ?? "The action had no task and was withheld. It did not run."
+                        check = reason
+                    } else if blank {
+                        check = "The reply was empty. Answer the user's question from existing evidence. Do not repeat any actions."
+                    } else {
+                        check = progress.problem
+                    }
+                    if !nudged, !(declined && !progress.acted), let problem = check, pendingQuestion == nil {
                         log.write("local", ["type":"completion_rejected", "reason":problem])
                         nudged = true
                         try text("Completion check: " + problem)
@@ -1739,7 +1932,10 @@ public final class LiveBrain: Brain {
                         repetitions = Repetitions()
                         interruptedSpeechEpoch = nil
                         owed = false
-                        onAnswer(log.safe(answer))
+                        answeredDeclined = declined
+                        answeredWithheld = !hostTurn && withheldCurrent
+                        defer { answeredDeclined = false; answeredWithheld = false }
+                        onAnswer(blank ? "I didn’t get an answer to that question." : log.safe(answer))
                     } else { return log.safe(answer) }
                 }
                 hadTool = false

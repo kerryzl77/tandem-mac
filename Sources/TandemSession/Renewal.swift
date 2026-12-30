@@ -39,6 +39,7 @@ package struct EffectLedger: Sendable {
         package var state: State
         package var statuses: [String]?
         package var postedCharacters: Int?
+        var focusedTextField = false
         package var approvalRenewed = false
         package var heldBy: String?   // The refusal, until the model shows it has it.
     }
@@ -75,6 +76,9 @@ package struct EffectLedger: Sendable {
         guard let index = entries.lastIndex(where: { $0.callID == callID && $0.statuses == nil }) else { return }
         entries[index].statuses = result.results.map(\.status)
         entries[index].postedCharacters = result.posted_characters
+        if let click = result.click {
+            entries[index].focusedTextField = ["AXTextField","AXTextArea"].contains(click.role)
+        }
         let none = result.results.allSatisfy {
             $0.status == "skipped" || $0.status == "needs_confirmation" || $0.code == "invalid_command"
         }
@@ -161,6 +165,28 @@ package struct EffectLedger: Sendable {
     package mutating func approved(act: Act) {
         for index in entries.indices where entries[index].needsApproval && Self.covers(act.commands, entries[index].commands) {
             entries[index].approvalRenewed = true
+        }
+    }
+
+    // A peer can rotate between a successful edit and the next model call.
+    // Keep duplicate protection for the edit. A fresh review still has to
+    // read back the addressed draft. Never waive an uncertain activation.
+    package var blocksTimedSend: Bool {
+        entries.contains { entry in
+            guard entry.state == .uncertain else { return false }
+            guard !entry.needsApproval, let statuses = entry.statuses,
+                  statuses.count == entry.commands.count, statuses.allSatisfy({ $0 == "succeeded" })
+            else { return true }
+            var steps = entry.commands[...]
+            if case .click(_,_,.left,1)?? = steps.first, entry.focusedTextField { steps = steps.dropFirst() }
+            if steps.first == .key(["cmd","a"]) { steps = steps.dropFirst() }
+            guard steps.count == 1, case .type(let text)?? = steps.first,
+                  !text.isEmpty else { return true }
+            // Bridge can only complete a multiline edit by pasting into a
+            // readable editor and verifying the result. Embedded paragraph
+            // breaks are text. A distinct Return command is still an effect.
+            let disallowed = CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn:"\r\n"))
+            return text.rangeOfCharacter(from:disallowed) != nil || text.last?.isNewline == true
         }
     }
 

@@ -58,7 +58,7 @@ private func writeJSON(_ object: Any, to url: URL) throws {
     #expect(finishedLine.hasPrefix("Finished task"))
     #expect(!text.contains("Past tasks are finished"))
 
-    let found = MemoryTools(store: crashed, session: "s2").handle("recall", arguments: #"{"query":"sample"}"#)
+    let found = MemoryTools(store: crashed, session: "s2").handle("recall", arguments: #"{"query":"sample","history":true}"#)
     let rows = try #require(found["tasks"] as? [[String: Any]])
     let progress = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"] as! String, $0["progress"] as! String) })
     #expect(progress == [done: "finished", paused: "unfinished", quit: "unfinished", running: "unfinished"])
