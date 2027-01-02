@@ -35,9 +35,73 @@
     "allowed": true,
     "effects": 0,
     "events": "validate tab reserve draft_changed post",
+    "phase": "posted",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve cancel post",
     "phase": "cancelled",
     "policy": "routine",
     "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve app_changed post",
+    "phase": "posted",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve voice_heard post",
+    "phase": "posted",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve voice_heard stop post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve display_changed post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tick tick tick tick tick reserve keyboard_takeover post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tick tick tick tick tick reserve swap_7_9 control_moved label_changed recipient_changed same_app_window_changed post commit receipt",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate yes reserve swap_7_9 post commit receipt",
+    "phase": "delivered",
+    "policy": "explicit",
+    "posts": 1
   },
   {
     "allowed": true,
@@ -74,7 +138,7 @@
   {
     "allowed": true,
     "effects": 1,
-    "events": "validate tab reserve post reject investigate absence_proved retry_by_user reserve post retry_commit receipt",
+    "events": "validate tab reserve post reject investigate absence_proved retry_by_user validate tick tick tick tick tick reserve post retry_commit receipt",
     "phase": "delivered",
     "policy": "routine",
     "posts": 2
@@ -90,7 +154,7 @@
   {
     "allowed": true,
     "effects": 1,
-    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user reserve commit receipt post",
+    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user validate tab reserve commit receipt post",
     "phase": "delivered",
     "policy": "routine",
     "posts": 1
@@ -98,7 +162,7 @@
   {
     "allowed": true,
     "effects": 2,
-    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user reserve post retry_commit receipt commit",
+    "events": "validate tab reserve post crash recover inconclusive disclose_risk retry_by_user validate tab reserve post retry_commit receipt commit",
     "phase": "delivered",
     "policy": "routine",
     "posts": 2
@@ -128,11 +192,75 @@
     "posts": 1
   },
   {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate reserve post commit receipt",
+    "phase": "timer",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate yes reserve post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
     "allowed": true,
     "effects": 1,
-    "events": "validate reserve post commit receipt",
+    "events": "validate tick typed_yes reserve post commit receipt",
     "phase": "delivered",
-    "policy": "waiver",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate typed_yes reserve post commit receipt",
+    "phase": "delivered",
+    "policy": "explicit",
+    "posts": 1
+  },
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate cancel typed_yes reserve post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": false,
+    "effects": 0,
+    "events": "validate tick tick tick tick cancel tick reserve post",
+    "phase": "cancelled",
+    "policy": "routine",
+    "posts": 0
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate tab reserve post reject investigate absence_proved retry_by_user reserve post",
+    "phase": "draft",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 1,
+    "events": "validate tab reserve post investigate inconclusive disclose_risk retry_by_user validate tick commit receipt tab reserve post",
+    "phase": "delivered",
+    "policy": "routine",
+    "posts": 1
+  },
+  {
+    "allowed": true,
+    "effects": 0,
+    "events": "validate yes reserve post reject investigate absence_proved retry_by_user validate tab expire reserve post",
+    "phase": "cancelled",
+    "policy": "explicit",
     "posts": 1
   }
 ]

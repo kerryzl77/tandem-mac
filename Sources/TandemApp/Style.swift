@@ -8,8 +8,14 @@ extension NSColor {
     static let secondaryInk = NSColor(rgb:0x545C74)
 }
 
-private final class ActionButton: NSButton {
+final class ActionButton: NSButton {
+    var held: (Bool) -> Void = { _ in }     // The mouse is down on it. The action comes in between.
     override var acceptsFirstResponder: Bool { isEnabled }
+    override func mouseDown(with event: NSEvent) {
+        held(true)
+        super.mouseDown(with:event)         // Returns when the mouse is up.
+        held(false)
+    }
 }
 
 @MainActor extension NSView {

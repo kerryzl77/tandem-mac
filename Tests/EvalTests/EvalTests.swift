@@ -119,7 +119,7 @@ import Testing
 }
 
 @Test func tiedNonstopRowsAndDiagnostics() throws {
-    // Regression based on the two displayed rows in F942DC5C f_19.
+    // Regression based on the two displayed rows in the fixture.
     let date = try #require(Calendar.current.date(from:DateComponents(year:2027,month:1,day:3)))
     let first = try #require(FlightRow("7:30 AM – 1:45 PM United 4 hr 15 min SFO–MSY Nonstop $439"))
     let second = try #require(FlightRow("11:59 PM – 6:16 AM+1 United 4 hr 17 min SFO–MSY Nonstop $439"))
@@ -223,4 +223,27 @@ import Testing
     #expect(!Browser.dismissalFirst([click,.openApp("Other")]))
     #expect(!Browser.dismissalFirst([click,.type("unrelated")]))
     #expect(!Browser.dismissalFirst([.key(["return"])]))
+}
+
+@Test func manifestBrowserIsBinding() throws {
+    for spec in try Spec.load() where spec.cleanup == "closePrivateWindow" {
+        #expect(spec.acceptsBrowser(spec.bundle.isEmpty ? "org.other.browser" : spec.bundle))
+        #expect(spec.acceptsBrowser("net.unrelated.browser") == spec.bundle.isEmpty)
+        #expect(!spec.acceptsBrowser(nil))
+    }
+}
+
+@Test func answerNeedsWholeObservedValue() throws {
+    let tasks = try Spec.load()
+    for (id, page, answer) in [(24,"Boston $530","$530 or $550"), (21,"Chicago $238.75","$238.75 and $238.70"),
+                               (22,"Honolulu 16:05","16:05 or 18:05")] {
+        let spec = try #require(tasks.first { $0.id == id })
+        #expect(!Evidence.web(spec,title:"",host:"",body:page,answer:answer).passed)
+    }
+    #expect(overlaps("10 min, 30 min, 90 min", "10 min or 30 min", pattern: #"\b\d+ min"#))
+    for (id, page, answer) in [(24,"Boston $530","$53"), (21,"Chicago $238.75","$238"),
+                               (22,"Honolulu 16:05","6:05")] {
+        let spec = try #require(tasks.first { $0.id == id })
+        #expect(!Evidence.web(spec,title:"",host:"",body:page,answer:answer).passed)
+    }
 }

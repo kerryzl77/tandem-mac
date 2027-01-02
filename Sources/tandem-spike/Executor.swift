@@ -20,10 +20,10 @@ final class SpikeExecutor {
         if enabled {
             let input = try TandemInput.Executor(target: getpid())
             fixture.routeProcessClicks()
-            bridge = ToolBridge(executor: input, sendLike: { _ in false }) { event in
+            bridge = ToolBridge(executor: input, validate: { event in
                 guard let x = event.x, let y = event.y, fixture.ownsButton(at: CGPoint(x: x, y: y))
                 else { throw Failure("Refused click outside visible fixture button") }
-            }
+            })
         } else {
             bridge = nil
         }

@@ -101,7 +101,7 @@ struct Harness {
         guard let jpeg = NSBitmapImageRep(cgImage: marked).representation(using: .jpeg, properties: [.compressionFactor: 0.75])
         else { throw CheckFailure("Screenshot encoding failed") }
         bridge.record(FrameRecord(id: id, mapping: mapping,
-                                  layout: layout, front: front))
+                                  layout: layout))
         return jpeg
     }
 }

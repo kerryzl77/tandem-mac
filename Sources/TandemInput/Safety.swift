@@ -50,7 +50,7 @@ public struct KillSwitch: Sendable {
     }
 }
 
-/// What the listen-only tap saw, reduced to what the arbiter needs.
+/// What the input tap saw, reduced to what the arbiter needs.
 public struct ObservedInput: Equatable, Sendable {
     public enum Kind: String, Sendable { case keyDown, keyUp, flagsChanged, mouseDown, mouseUp, mouseMove, mouseDrag, scroll }
     public var kind: Kind

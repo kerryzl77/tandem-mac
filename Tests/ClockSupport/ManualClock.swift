@@ -25,6 +25,13 @@ import TandemCore
         for (deadline,wake) in timers.values where deadline <= now { wake.finish() }
     }
 
+    // The Mac sleeps. Time passes and no timer fires before it wakes.
+    package private(set) var slept = Duration.zero
+    package func suspend(_ duration: Duration) {
+        slept += duration
+        advance(duration)
+    }
+
     package func waiting(in duration: Duration) -> Bool {
         timers.values.contains { $0.0 == now + duration }
     }

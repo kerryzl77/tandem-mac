@@ -24,6 +24,8 @@ import TandemCore
 }
 
 @MainActor private final class OfflineDesktop: Brain, SessionLog, EventPoster {
+    // Historical packet replay.
+    var legacyActions = true
     let (events, stream) = AsyncStream<Data>.makeStream()
     var rows = [Object]()
     var captures = 0
@@ -105,8 +107,8 @@ import TandemCore
     #expect(controls == ["inputTap","quiet","button"])
 }
 
-// Replay the first screen inspection from 76711B5A and the continuous motion
-// in 92221AFC. An acknowledgement can put the panel back in Listening before
+// Replay the first screen inspection and the continuous motion
+// in a later trial. An acknowledgement can put the panel back in Listening before
 // the first tool. Movement must yield once and a new frame must carry the goal.
 @MainActor @Test(arguments:[true,false]) func motionDuringFirstLookRecoversOnce(acknowledged: Bool) async throws {
     _ = NSApplication.shared
@@ -194,7 +196,8 @@ import TandemCore
     #expect(fake.rows.filter { $0["type"] as? String == "resume" }.count == 1)
 }
 
-// Stop while the controller is still waiting for input to go quiet.
+// Stop while the controller is still waiting for input to go quiet. The button ends the work. The
+// model's own stop ends input only: the one recheck after the user's hand still comes.
 @MainActor @Test(arguments:["button","voice"]) func stopCancelsPendingRecheck(route: String) async throws {
     _ = NSApplication.shared
     let clock = ManualClock()
@@ -205,6 +208,7 @@ import TandemCore
     app.attach(loop,executor:executor,voice:true)
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,
                           execute:{ _,_ in BatchResult([]) },confirm:{ _ in false })
+    brain.clock = clock     // Without it the retry after 20 seconds of silence runs on real time.
     loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
     let run = Task { try await brain.run {} }
     defer { app.stop(); fake.close(); run.cancel(); app.detach() }
@@ -218,16 +222,19 @@ import TandemCore
     if route == "button" { app.bubble.cancel("Stopped") }
     else {
         fake.stream.yield(Data(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"stop","call_id":"halt","arguments":"{}"}}"#.utf8))
-        for _ in 0..<5000 where !brain.currentRequest.isEmpty { await Task.yield() }
+        for _ in 0..<5000 where !fake.rows.contains(where:{ $0["type"] as? String == "model_stop" }) { await Task.yield() }
     }
     let frames = fake.captures
-    clock.advance(.seconds(60))
+    clock.advance(route == "button" ? .seconds(60) : .seconds(1))     // The recheck comes well before that retry.
     for _ in 0..<500 { await Task.yield() }
-    #expect(fake.captures == frames)
-    #expect(!fake.rows.contains { ["resume","silence_retry"].contains($0["type"] as? String ?? "") })
+    let resumes = fake.rows.filter { ["resume","silence_retry"].contains($0["type"] as? String ?? "") }.count
+    #expect(fake.captures == frames + (route == "voice" ? 1 : 0) && resumes == (route == "voice" ? 1 : 0),"\(fake.captures - frames) \(resumes)")
+    #expect(executor.postedCount == 0 && executor.heldCount == 0)
 }
 
-@MainActor @Test func clickedApprovalOnlyIgnoresMotionDuringBatch() async throws {
+// The hand that clicked Yes still moves. A click, a scroll or a key is a takeover.
+@MainActor @Test(arguments:[ObservedInput.Kind.mouseMove,.mouseDown,.scroll,.keyDown])
+func clickedApprovalOnlyIgnoresMotionDuringBatch(kind: ObservedInput.Kind) async throws {
     _ = NSApplication.shared
     let app = Controller(), fake = OfflineDesktop()
     app.renderOffscreen = true
@@ -238,7 +245,7 @@ import TandemCore
     var posts = 0
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,approved in
         guard approved else { return BatchResult([.confirm]) }
-        executor.observe(.init(kind:.mouseMove,time:1))
+        executor.observe(.init(kind:kind,keyCode:kind == .keyDown ? 0 : nil,time:1))
         try loop.checkInput()
         posts += 1
         return BatchResult([.ok])
@@ -255,8 +262,9 @@ import TandemCore
     try #require(app.decision.pending)
     app.bubble.answer(true)
     for _ in 0..<5000 where !loop.paused && fake.captures < 2 { await Task.yield() }
-    #expect(posts == 1 && !loop.paused && executor.generation == 0)
-    #expect(!app.handle(.init(kind:.mouseMove,time:2)))
+    let moved = kind == .mouseMove
+    #expect(posts == (moved ? 1 : 0) && loop.paused == !moved && (executor.generation == 0) == moved)
+    if moved { #expect(!app.handle(.init(kind:.mouseMove,time:2))) }
 }
 
 @MainActor @Test func secondTakeoverHasItsOwnTimeout() async throws {
@@ -344,8 +352,6 @@ import TandemCore
     app.update(.open,nil)
     app.update(.action,"  Enter\none   line\tand check  ")
     #expect(text() == "Enter one line and check")
-    app.update(.ready,"Stopped by request")
-    #expect(text()?.contains("next request") == true)
     app.update(.fail,nil,failure:SessionIssue.controls)
     #expect(text()?.contains("bubble") == true)
     app.update(.fail,"response.failed")
@@ -457,10 +463,10 @@ import TandemCore
     for kind in ["stop","speechStart"] {
         for _ in 0..<5 {
             let fake = OfflineDesktop(), sink = TimingSink()
-            let executor = TandemInput.Executor(testSink:sink,waitForInterruption:true)
+            let executor = TandemInput.Executor(testSink:sink,waitForInterruption:kind == "stop")
             let loop = Loop(executor:executor,log:fake)
             let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
-            let lines = (1...500).map(String.init).joined(separator:"\n")
+            let lines = (1...(kind == "stop" ? 500 : 12)).map(String.init).joined(separator:"\n")
             var finished = false
             let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in
                 try await executor.execute(.type(lines),mapping:map,ticket:executor.generation)
@@ -481,9 +487,14 @@ import TandemCore
             }
             fake.stream.yield(Data(#"{"type":"response.created","response":{"id":"r"}}"#.utf8))
             fake.stream.yield(Data(#"{"type":"response.output_item.done","response_id":"r","item":{"type":"function_call","name":"act","call_id":"type","arguments":"{\"frame_id\":\"f_1\",\"commands\":[{\"do\":\"type\",\"text\":\"list\"}]}"}}"#.utf8))
-            for _ in 0..<5000 where !fake.rows.contains(where:{ $0["type"] as? String == "interrupted_call" }) {
-                await Task.yield()
+            if kind == "speechStart" {
+                // A sound ends nothing. Every line is typed.
+                for _ in 0..<4000 where !finished { try await Task.sleep(for:.milliseconds(5)) }
+                #expect(start > 0 && finished && executor.heldCount == 0 && executor.postedCharacters == lines.count)
+                continue
             }
+            for _ in 0..<5000 where executor.generation == 0 || executor.heldCount > 0 { await Task.yield() }
+            for _ in 0..<200 { await Task.yield() }
             try #require(start > 0 && executor.heldCount == 0 && executor.generation > 0)
             let count = sink.posts.count
             let elapsed = try #require(sink.posts.last) - start
@@ -565,6 +576,8 @@ import TandemCore
 
 @MainActor @Test(arguments:["transcript","marker","response.completed","response.cancelled","response.failed","response.incomplete"])
 func speechInterruptReturnsToStandby(path: String) async throws {
+    // Words or a sound end nothing. The action finishes, its turn is answered, and the session returns to standby.
+    var running = true, finished = false
     let withTranscript = path == "transcript"
     _ = NSApplication.shared
     let clock = ManualClock()
@@ -577,11 +590,13 @@ func speechInterruptReturnsToStandby(path: String) async throws {
     let brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in
         fake.stream.yield(Data(#"{"type":"input_audio_buffer.speech_started","item_id":"new"}"#.utf8))
         if withTranscript { fake.stream.yield(Data(#"{"type":"session.input_transcript.delta","delta":"hold on"}"#.utf8)) }
-        while !Task.isCancelled { await Task.yield() }
+        while running { try Task.checkCancellation(); await Task.yield() }
+        finished = true
         return BatchResult([.ok])
     },confirm:{ _ in false })
     brain.onAct = loop.onAct
     brain.onSpeech = loop.onSpeech
+    brain.onAnswer = loop.onAnswer
     loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
     let run = Task { try await brain.run {} }
     defer { app.stop(); app.detach(); fake.close(); run.cancel() }
@@ -589,29 +604,32 @@ func speechInterruptReturnsToStandby(path: String) async throws {
     try await loop.submit("Write numbers")
     fake.stream.yield(Data(#"{"type":"response.created","response":{"id":"original"}}"#.utf8))
     fake.stream.yield(Data(#"{"type":"response.output_item.done","item":{"type":"function_call","name":"act","call_id":"turn","arguments":"{\"frame_id\":\"f_1\",\"commands\":[{\"do\":\"type\",\"text\":\"a\"}]}"}}"#.utf8))
-    for _ in 0..<5000 where executor.generation == 0 || (withTranscript && fake.captures < 2) {
+    for _ in 0..<5000 where !fake.rows.contains(where:{ ($0["type"] as? String)?.contains(withTranscript ? "transcript" : "speech_started") == true }) {
         await Task.yield()
     }
-    #expect(executor.generation > 0 && executor.heldCount == 0)
-    #expect(app.busy && !loop.paused)
-    if withTranscript {
-        #expect(panelText(app).contains("Working on your request"))
-    } else {
-        #expect(panelText(app).contains("standby") == loop.onStandby)
-    }
+    for _ in 0..<500 { await Task.yield() }
+    #expect(executor.generation == 0 && fake.captures == 1 && !finished)
+    #expect(app.busy && !loop.paused && !loop.onStandby && !panelText(app).contains("standby"))
     if path.hasPrefix("response.") {
-        // No transcript followed the interruption. A service response can
-        // still start and end while the consumer waits for the next turn.
+        // No transcript followed the sound. A service response can still start and end over the action.
         fake.stream.yield(Data(#"{"type":"session.delegation.created","delegation":{"response_id":"next"}}"#.utf8))
         fake.stream.yield(Data(#"{"type":"response.created","response":{"id":"next"}}"#.utf8))
         fake.stream.yield(Data(#"{"type":"\#(path)","response":{"id":"next","usage":{}}}"#.utf8))
         for _ in 0..<5000 where !fake.rows.contains(where:{ $0["type"] as? String == path }) { await Task.yield() }
         #expect(fake.rows.contains(where:{ $0["type"] as? String == path }))
     }
+    running = false
+    for _ in 0..<5000 where fake.creates < 2 { await Task.yield() }
+    #expect(finished && fake.creates == 2 && executor.generation == 0)
+    #expect(fake.sent.filter { String(describing:$0).contains("hold on") }.count == (withTranscript ? 1 : 0))
+    fake.stream.yield(Data(#"{"type":"response.created","response":{"id":"done"}}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.output_text.done","response_id":"done","text":"Written."}"#.utf8))
+    fake.stream.yield(Data(#"{"type":"response.completed","response":{"id":"done"}}"#.utf8))
+    for _ in 0..<500 { await Task.yield() }
     #expect(!loop.responseInFlight)
     clock.advance(.seconds(60))
     for _ in 0..<5000 where !loop.onStandby { await Task.yield() }
-    #expect(loop.onStandby && panelText(app).contains("standby"))
+    #expect(loop.onStandby && panelText(app) == "Written.")       // The answer stays readable.
     app.bubble.send("Next request")
     for _ in 0..<5000 where loop.currentRequest != "Next request" { await Task.yield() }
     #expect(loop.currentRequest == "Next request" && !loop.onStandby)
@@ -773,6 +791,7 @@ func videoStaysOnDuringWork(path: String) async throws {
         #expect(!loop.onStandby)
         return BatchResult([.ok])
     },confirm:{ _ in false })
+    brain.clock = ManualClock()     // The retry after 20 seconds of silence must not run on real time.
     brain.onSpeech = loop.onSpeech
     brain.onAct = loop.onAct
     brain.onAnswer = loop.onAnswer
@@ -820,12 +839,11 @@ func videoStaysOnDuringWork(path: String) async throws {
     #expect(videoDuringTool == true && !loop.onStandby)
 }
 
-// Controller, session and event reader together, stopped inside the two
-// seconds between the user's words and the recovery request.
+// Controller, session and event reader together. The user speaks while the first action runs.
 @MainActor private final class SpeechDesk {
     let clock = ManualClock(), fake = OfflineDesktop()
     let app: Controller, executor: TandemInput.Executor, loop: Loop, brain: LiveBrain
-    var acts = 0
+    var acts = 0, running = true         // The first action runs until this is false.
     private var run: Task<String,Error>?
 
     init() {
@@ -836,12 +854,13 @@ func videoStaysOnDuringWork(path: String) async throws {
         executor = TandemInput.Executor(testSink:fake)
         loop = Loop(executor:executor,log:fake)
         app.attach(loop,executor:executor,voice:true)
-        var count: () -> Int = { 0 }
+        var count: () -> Int = { 0 }, busy: () -> Bool = { false }
         brain = LiveBrain(transport:fake,log:fake,capture:fake.shot,execute:{ _,_ in
-            if count() == 1 { try await clock.sleep(until:clock.now + .seconds(500)) }
+            if count() == 1 { while busy() { try Task.checkCancellation(); await Task.yield() } }
             return BatchResult([.ok])
         },confirm:{ _ in false })
         count = { [unowned self] in acts += 1; return acts }
+        busy = { [weak self] in self?.running == true }
         brain.clock = clock
         brain.onAct = loop.onAct
         brain.onSpeech = loop.onSpeech
@@ -863,11 +882,20 @@ func videoStaysOnDuringWork(path: String) async throws {
         emit(#"{"type":"response.created","response":{"id":"old"}}"#)
         act("one")
         await until { acts == 1 }
+        let ticket = executor.generation
         emit(#"{"type":"session.input_transcript.delta","delta":"\#(words)"}"#)
-        await until { fake.captures == 2 }
         await drain()
-        try #require(acts == 1 && fake.captures == 2 && creates == 1)
+        // Words end nothing: the action still runs and nothing new was asked.
+        try #require(acts == 1 && fake.captures == 1 && creates == 1 && executor.generation == ticket)
     }
+    // The action finishes. Its result takes the words to the model.
+    func land() async {
+        emit(#"{"type":"response.completed","response":{"id":"old"}}"#)
+        running = false
+        await until { creates == 2 }
+        await drain()
+    }
+    func told(_ words: String) -> Int { fake.sent.filter { String(describing:$0).contains(words) }.count }
     func finish() { app.stop(); fake.close(); run?.cancel(); app.detach() }
 }
 
@@ -886,34 +914,36 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     case "panelShortcut": desk.app.bubble.cancel(PanelKeys.periodStop)
     default: desk.app.bubble.toggleMic()
     }
-    desk.clock.advance(.seconds(2))
+    desk.clock.advance(.seconds(4))
     await desk.drain()
-    #expect(desk.creates == 1 && desk.acts == 1)
-    #expect(!desk.fake.rows.contains { $0["state"] as? String == "sent" })
+    #expect(desk.creates == 1 && desk.acts == 1 && desk.told("Use bold") == 0)
     #expect(desk.app.busy == (route == "mute"))
     if route == "mute" {
         #expect(desk.loop.microphoneMuted)
-        #expect(panelText(desk.app).contains("Mic muted. Type to continue."))
+        // Muting ends nothing that runs. The words said before it still arrive.
+        await desk.land()
+        #expect(desk.creates == 2 && desk.told("Use bold") == 1)
+        desk.emit(#"{"type":"response.created","response":{"id":"new"}}"#)
+        desk.emit(#"{"type":"response.output_text.done","text":"Bold it is."}"#)
+        desk.emit(#"{"type":"response.completed","response":{"id":"new"}}"#)
+        await desk.drain()
         desk.clock.advance(.seconds(60))
         await desk.until { desk.loop.onStandby }
         #expect(desk.loop.onStandby)
     }
 }
 
-// Every way a recovery can end leaves Thinking for a state the user can act in.
+// Words over a running action reach the model with its result. Every way that turn can end leaves
+// Thinking for a state the user can act in.
 @MainActor @Test(arguments:["text","empty","unanswered"]) func spokenRecoveryNeverStaysThinking(path: String) async throws {
     let desk = SpeechDesk()
     desk.app.limits = .timed   // The limits are optional now. This test covers them.
     defer { desk.finish() }
     try await desk.speak("Stop")
-    #expect(panelText(desk.app).contains("Working on your request"))
     desk.emit(#"{"type":"session.output_transcript.delta","delta":"Okay"}"#)
-    await desk.until { panelText(desk.app) == "Okay" }
-    desk.clock.advance(.seconds(2))
-    await desk.until { desk.creates == 2 }
     await desk.drain()
-    #expect(desk.creates == 2 && desk.loop.responseInFlight)
-    #expect(panelText(desk.app).contains("Working on your request"))
+    await desk.land()
+    #expect(desk.creates == 2 && desk.loop.responseInFlight && desk.told("Stop") == 1)
     if path == "unanswered" {
         for _ in 0..<2 { desk.clock.advance(.seconds(20)); await desk.drain() }
         #expect(desk.creates == 3)
@@ -937,11 +967,11 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     try await desk.speak("Use bold")
     if acknowledged {
         desk.emit(#"{"type":"session.output_transcript.delta","delta":"Okay"}"#)
-        await desk.until { panelText(desk.app) == "Okay" }
+        await desk.drain()
     }
     desk.executor.observe(.init(kind:.keyDown,keyCode:7,time:1))
     desk.executor.observe(.init(kind:.keyUp,keyCode:7,time:1.1))
-    #expect(throws:InputFailure.interrupted) { try desk.loop.checkInput() }
+    #expect(throws:InputFailure.interrupted) { try desk.loop.checkInput() }   // The user's hand ends the action.
     await desk.until { desk.clock.waiting(in:.milliseconds(400)) }
     desk.clock.advance(.milliseconds(400))
     await desk.until { desk.creates == 2 }
@@ -973,6 +1003,7 @@ func localControlCancelsSpeechRecovery(route: String) async throws {
     await desk.drain()
     #expect(desk.creates == 2 && desk.app.busy && !desk.loop.paused)
     #expect(desk.fake.rows.contains { $0["type"] as? String == "request" && $0["text"] as? String == "Also underline it" })
+    #expect(desk.told("Use bold") == 1)        // The words said before the typing are not lost.
 }
 
 // A second typed request during a wait is delivered, the running action is
@@ -1318,6 +1349,7 @@ extension QuietTiming { static let earlier = QuietTiming(pointer:.milliseconds(1
             Issue.record("Unexpected action")
             return BatchResult([])
         },confirm:{ _ in false })
+        brain.clock = clock     // Without it the retry after 20 seconds of silence runs on real time.
         return Peer(fake:fake,executor:executor,loop:loop,brain:brain)
     }
     func up(_ p: Peer) { p.loop.enableTakeover(p.brain,bridge:ToolBridge(executor:p.executor)) }
@@ -1758,7 +1790,7 @@ func aFailedRequestIsBackBeforeTheNextSessionOpens(newer: String, look: String) 
     gate.open = true
     for _ in 0..<20 where p.fake.creates == 0 { await d.drain(); d.clock.advance(.milliseconds(100)) }
     await d.drain()
-    #expect(StartDesk.sent(p) == burst && p.fake.creates == 1)
+    #expect(StartDesk.sent(p) == burst && p.fake.creates == 1,"\(p.fake.creates)")
     let note = try #require(p.fake.rows.compactMap { $0["takeover"] as? Object }.last)
     #expect((note["state"] as? String)?.contains("several requests in a row") == true)
     // The next request goes out alone.
@@ -1766,7 +1798,7 @@ func aFailedRequestIsBackBeforeTheNextSessionOpens(newer: String, look: String) 
     d.app.bubble.enter("Write CEDAR")
     await d.until { p.fake.creates == 2 }
     await d.drain()
-    #expect(StartDesk.sent(p) == burst + ["Write CEDAR"] && p.fake.creates == 2)
+    #expect(StartDesk.sent(p) == burst + ["Write CEDAR"] && p.fake.creates == 2,"\(p.fake.creates)")
     p.loop.stop("Screen capture ended",failure:SessionIssue.captureStart)
     d.app.detach()
     await d.drain()
@@ -1818,6 +1850,9 @@ func aFailedRequestIsBackBeforeTheNextSessionOpens(newer: String, look: String) 
                 return BatchResult([])
             },confirm:{ _ in false })
         }
+        // Reconnect advances the simulated desktop by six seconds. Use
+        // that same clock for the service's twenty-second silence timer.
+        for brain in brains { brain.clock = desk.clock }
     }
     // Connects with OAK typed first. The gate then holds the screenshot each new request needs.
     func open(oakGoesOut: Bool) async {
@@ -1881,7 +1916,8 @@ func aFailedRequestIsBackBeforeTheNextSessionOpens(newer: String, look: String) 
     }
     func finish() { run?.cancel(); desk.app.stop(); desk.app.detach() }
 }
-// They go out once on the new connection, in order and in one turn, and a later drop repeats nothing.
+// They go out once on the new connection, in order and in one turn. A later drop sends none of them again: they are
+// history there, and one question to the model goes on with them.
 @MainActor @Test(arguments:[[],["Write PINE","Write BIRCH"]],[false,true])
 func requestsWaitingAtADropGoOutOnce(more: [String], takeover: Bool) async throws {
     let r = Rebuilds(), all = ["Write OAK"] + more
@@ -1902,7 +1938,7 @@ func requestsWaitingAtADropGoOutOnce(more: [String], takeover: Bool) async throw
     await r.drop(1)
     await r.reconnect()
     try #require(r.seeds.count == 2)
-    #expect(r.sent(2).isEmpty && r.links[2].creates == 0 && r.history(1).count == all.count)
+    #expect(r.sent(2).isEmpty && r.links[2].creates == 1 && r.history(1).count == all.count)
     #expect(await r.fail().isEmpty)
 }
 // A request the old connection sent stays history, whether or not it was answered.
@@ -1926,14 +1962,14 @@ func aSentRequestIsNotSentAgainAfterADrop(answered: Bool, takeover: Bool) async 
     #expect(r.history(0) == ["Latest request from the user: Write OAK"])
     #expect(await r.fail().isEmpty)
 }
-// With nothing unsent, a rebuilt connection waits for the user as before.
+// With nothing unsent, a rebuilt connection repeats no words. The open request brings one question to the model.
 @MainActor @Test func aDropWithNothingUnsentAsksForNothing() async throws {
     let r = Rebuilds()
     defer { r.finish() }
     await r.open(oakGoesOut:true)
     await r.drop(0)
     await r.reconnect()
-    #expect(r.tries == 2 && r.sent(1).isEmpty && r.links[1].creates == 0)
+    #expect(r.tries == 2 && r.sent(1).isEmpty && r.links[1].creates == 1)
 }
 @MainActor @Test func waitingRequestsSurviveASecondDropBeforeTheStart() async throws {
     let r = Rebuilds()
@@ -2027,18 +2063,18 @@ func aSentRequestIsNotSentAgainAfterADrop(answered: Bool, takeover: Bool) async 
     #expect(d.app.bubble.draft.isEmpty && !panelText(d.app).contains("OAK"))
 }
 
-// The user speaks over a running action while typed requests still wait for their screenshot. The
-// note lists them with the spoken words, and none goes out as a request with the next typed one.
+// The user speaks over a running action while typed requests still wait for their screenshot. The words
+// end nothing: the action finishes, the typed requests go out in order, and the words arrive once.
 @MainActor @Test func speechOverARunningActionCarriesWaitingRequests() async throws {
     let clock = ManualClock(), fake = OfflineDesktop(), gate = Gate()
-    var acting = false
+    var acting = false, running = true, finished = false
     let brain = LiveBrain(transport:fake,log:fake,settle:gate.wait,capture:fake.shot,execute:{ _,_ in
         acting = true
-        while !Task.isCancelled { await Task.yield() }
+        while running { try Task.checkCancellation(); await Task.yield() }
+        finished = true
         return BatchResult([.ok])
     },confirm:{ _ in false })
     brain.clock = clock
-    brain.onSpeechInterruption = { true }
     let p = StartDesk.Peer(fake:fake,executor:TandemInput.Executor(testSink:fake),
                            loop:Loop(executor:TandemInput.Executor(testSink:fake),log:fake),brain:brain)
     let run = Task { try await brain.run {} }
@@ -2054,15 +2090,17 @@ func aSentRequestIsNotSentAgainAfterADrop(answered: Bool, takeover: Bool) async 
     let waiting = ["Write OAK","Write PINE"].map { text in Task { try await brain.submit(text) } }
     for _ in 0..<500 { await Task.yield() }
     fake.stream.yield(Data(#"{"type":"session.input_transcript.delta","delta":"Never mind those"}"#.utf8))
-    await until { clock.waiting(in:.seconds(2)) }
+    for _ in 0..<500 { await Task.yield() }
+    #expect(!finished)
     gate.open = true
-    for task in waiting { await #expect(throws:(any Error).self) { try await task.value } }
-    for _ in 0..<20 where fake.creates < 2 { clock.advance(.seconds(1)); for _ in 0..<500 { await Task.yield() } }
-    let note = try #require(fake.rows.compactMap { $0["takeover"] as? Object }.last)
-    #expect((note["previous_request"] as? String)?.hasSuffix("Write OAK\nWrite PINE") == true)
-    #expect(StartDesk.sent(p) == ["Write ASH"] && fake.creates == 2)
+    for task in waiting { try await task.value }
+    #expect(StartDesk.sent(p) == ["Write ASH","Write OAK","Write PINE"] && !finished)
+    running = false
+    for _ in 0..<8 { clock.advance(.seconds(1)); for _ in 0..<500 { await Task.yield() } }
+    #expect(finished && !fake.rows.contains { $0["type"] as? String == "interrupted_call" })
+    #expect(fake.sent.filter { String(describing:$0).contains("Never mind those") }.count == 1)
     try await brain.submit("Write CEDAR")
-    #expect(StartDesk.sent(p) == ["Write ASH","Write CEDAR"] && fake.creates == 3)
+    #expect(StartDesk.sent(p) == ["Write ASH","Write OAK","Write PINE","Write CEDAR"])
 }
 
 // The user speaks while a watch check is between two responses, and the service then falls silent.

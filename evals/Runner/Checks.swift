@@ -22,11 +22,17 @@ func normalized(_ value: String) -> String {
 
 func overlaps(_ text: String, _ answer: String, pattern: String) -> Bool {
     guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
-    let source = normalized(answer)
-    return regex.matches(in: source, range: NSRange(source.startIndex..., in: source)).contains {
-        guard let range = Range($0.range, in: source) else { return false }
-        return normalized(text).contains(source[range])
+    func values(_ input: String) -> Set<String> {
+        let source = normalized(input)
+        return Set(regex.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap {
+            guard let range = Range($0.range, in: source) else { return nil }
+            return String(source[range])
+        })
     }
+    // Every reported value of the checked kind needs evidence. A matching
+    // alternative cannot validate a second, unsupported claim.
+    let reported = values(answer)
+    return !reported.isEmpty && reported.isSubset(of:values(text))
 }
 
 func fixturePass(_ events: [Object], row: Int, button: String) -> (Bool, Int) {
@@ -177,7 +183,7 @@ func allBold(_ attributed: NSAttributedString) -> Bool {
         let expected = spec.expected
         let done = !answer.isEmpty
         evidence = spec.verifier + " AX check"
-        if privateWeb && (!browser.isPrivate(app,w) || prior.contains(w)) { evidence = "private target unverified"; return false }
+        if privateWeb && (!spec.acceptsBrowser(app.bundleIdentifier) || !browser.isPrivate(app,w) || prior.contains(w)) { evidence = "private target unverified"; return false }
         switch spec.verifier {
         case "checklist":
             // Review the native checkboxes and content in the retained final image.

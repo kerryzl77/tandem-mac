@@ -53,7 +53,7 @@ private func writeJSON(_ object: Any, to url: URL) throws {
 
     let text = try #require(crashed.briefing())
     let unfinishedLine = try #require(text.split(separator: "\n").first { $0.contains("Sort the sample list") })
-    #expect(unfinishedLine.contains("Unfinished") && unfinishedLine.contains("only if the user asks now"))
+    #expect(unfinishedLine.contains("Unfinished") && !unfinishedLine.contains("asks") && text.contains("not messages from the user"))
     let finishedLine = try #require(text.split(separator: "\n").first { $0.contains("Rename the sample folder") })
     #expect(finishedLine.hasPrefix("Finished task"))
     #expect(!text.contains("Past tasks are finished"))
@@ -362,13 +362,16 @@ private func writeJSON(_ object: Any, to url: URL) throws {
     let directory = folder()
     defer { try? FileManager.default.removeItem(at: directory) }
     let memory = try store(directory)
+    func retitle(_ id: String,_ goal: String) throws {
+        try memory.track(id,goal:goal,sendTo:nil,progress:nil,beforeChange:false,condition:nil,remaining:nil,watchBeforeChange:false,record:nil)
+    }
     let task = try #require(memory.begin("Sort the sample list", session: "s1"))
-    try memory.retitle(task, "Sort the sample list by date")
+    try retitle(task, "Sort the sample list by date")
     #expect(try store(directory).tasks.map(\.title) == ["Sort the sample list by date"])
-    #expect(throws: MemoryError.self) { try memory.retitle(task, "the password is hunter2") }
-    #expect(throws: MemoryError.notFound) { try memory.retitle("missing", "Other") }
+    #expect(throws: MemoryError.self) { try retitle(task, "the password is hunter2") }
+    #expect(throws: MemoryError.notFound) { try retitle("missing", "Other") }
     memory.finish(task, reason: .cancelled)
-    #expect(throws: MemoryError.notFound) { try memory.retitle(task, "Other") }
+    #expect(throws: MemoryError.notFound) { try retitle(task, "Other") }
     #expect(memory.tasks.map(\.title) == ["Sort the sample list by date"])
     #expect(memory.unfinished().isEmpty && memory.briefing() == nil)
     #expect(memory.readable().contains("(cancelled, not done)"))
@@ -433,7 +436,7 @@ func hintsFindTheCopyOfAForgottenFact(kind: String) throws {
         #expect(hints.first == ids[0] && result["shared_word_more"] as? Int == (kind == "common" ? 2 : nil))
         if kind != "common" { #expect(hints == [ids[0]]) }
     }
-    #expect((result["note"] as? String)?.contains("wait for permission") == true)
+    #expect((result["note"] as? String)?.contains("Only this entry changed") == true)
     // Nothing else was removed.
     #expect(try store(directory).tasks.count == titles.count)
 }

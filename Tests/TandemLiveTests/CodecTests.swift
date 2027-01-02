@@ -20,7 +20,10 @@ private let frame = Frame(id: "f_1", bounds: CGRect(x: -512, y: 20, width: 512, 
     let tools = try #require(backend["tools"] as? [Object])
     #expect(tools.compactMap { $0["name"] as? String } == ["act", "look", "stop"])
     let stop = try #require(tools.first { $0["name"] as? String == "stop" })
-    #expect((stop["description"] as? String)?.contains("current work on the Mac") == true)
+    // It says what the call ends and what goes on. The request itself stays open.
+    for part in ["Ends input on the Mac that has not finished","closes an open card","The request stays open"] {
+        #expect((stop["description"] as? String)?.contains(part) == true)
+    }
     #expect((Model.realtime.config["tools"] as? [Object])?.count == 2)
     let parameters = try #require(tools[0]["parameters"] as? Object)
     let properties = try #require(parameters["properties"] as? Object)
@@ -32,7 +35,8 @@ private let frame = Frame(id: "f_1", bounds: CGRect(x: -512, y: 20, width: 512, 
     for model in [Model.live, .realtime] {
         let act = try #require(model.tools.first { $0["name"] as? String == "act" })
         let description = try #require(act["description"] as? String)
-        #expect(description.contains("line break") && description.contains("separate act"))
+        #expect(!description.contains("only waits") && !description.contains("line break"))
+        #expect(description.contains("typing, key presses and clicks"))
     }
 }
 
@@ -98,7 +102,7 @@ private let frame = Frame(id: "f_1", bounds: CGRect(x: -512, y: 20, width: 512, 
     #expect((audio as? Object)?["delta"] as? [String: Int] == ["bytes": 4])
 }
 
-// Captured Live trial BAA9F79C, with opaque service identifiers shortened.
+// Captured Live trial, with opaque service identifiers shortened.
 @Test func replayLiveTwoStepClick() throws {
     let records = [
         #"{"event_id":"e1","type":"response.event","event":{"output_index":0,"sequence_number":28,"type":"response.output_item.done","item":{"call_id":"c1","status":"completed","arguments":"{\"frame_id\":\"f_1\",\"commands\":[{\"do\":\"click\",\"x\":512,\"y\":320}]}","id":"i1","name":"act","type":"function_call"}},"delegation_id":"d"}"#,
@@ -114,7 +118,7 @@ private let frame = Frame(id: "f_1", bounds: CGRect(x: -512, y: 20, width: 512, 
     }
 }
 
-// Realtime trial 16882394. The first call omitted x and y, then the
+// The first call omitted x and y, then the
 // service retried against the updated frame. IDs shortened for replay.
 @Test func replayRealtimeMissingCoordinatesAndRetry() throws {
     let raw = [

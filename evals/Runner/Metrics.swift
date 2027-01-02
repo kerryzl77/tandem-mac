@@ -14,6 +14,13 @@ struct Spec: Decodable {
     let row: Int?
     let wav: Bool?
 
+    // A named browser is part of the task. Open-ended web tasks retain
+    // the runner's normal private-window and ownership checks.
+    func acceptsBrowser(_ identifier: String?) -> Bool {
+        guard let identifier, !identifier.isEmpty else { return false }
+        return bundle.isEmpty || bundle == identifier
+    }
+
     var date: Date { Calendar.current.date(byAdding: .day, value: 14, to: Date())! }
     var text: String {
         let format = DateFormatter()

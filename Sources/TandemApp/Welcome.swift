@@ -61,7 +61,7 @@ enum InputAccess {
 
 // An accessory app has no Edit menu to route these shortcuts. Let the
 // secure field editor handle text insertion and selection directly.
-@MainActor final class WelcomeWindow: NSPanel {
+@MainActor final class WelcomeWindow: AppWindow {
     weak var credential: NSSecureTextField?
     var pasteText: (NSTextView) -> Void = { $0.paste(nil) }
 
@@ -239,7 +239,7 @@ enum InputAccess {
         refreshForFocus()
         updateCredentialStatus()
         if !window.isVisible || !window.isOnActiveSpace { window.center() }
-        NSApp.activate()
+        AppWindow.activateApp()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(key)
     }

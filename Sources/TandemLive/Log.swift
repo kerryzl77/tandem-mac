@@ -20,13 +20,21 @@ public final class EventLog: SessionLog {
 
     public func safe(_ text: String) -> String {
         text.replacingOccurrences(of: secret, with: "[redacted]")
-            .replacingOccurrences(of: #"sk-[\w*-]{8,}"#, with: "[redacted]", options: .regularExpression)
+            .replacingOccurrences(of: #"(?<![A-Za-z0-9])sk-[\w*-]{8,}"#, with: "[redacted]", options: .regularExpression)
     }
 
     static func scrub(_ value: Any, field: String = "", media: Bool = false) -> Any {
         if let data = value as? Data { return ["bytes": data.count] }
         if let dict = value as? Object {
             let kind = dict["type"] as? String ?? ""
+            // A rebuilt conversation repeats the session. The log keeps its size only.
+            if let parts = dict["content"] as? [Object],
+               (parts.first?["text"] as? String)?.hasPrefix(Conversation.mark) == true {
+                var clean = dict
+                clean["content"] = ["parts":parts.count,
+                                    "bytes":parts.reduce(0) { $0 + (($1["text"] as? String)?.utf8.count ?? 0) }]
+                return clean
+            }
             let isMedia = media || kind.contains("audio") || kind.contains("image")
             var clean = Object()
             for (key, val) in dict {
@@ -37,9 +45,9 @@ public final class EventLog: SessionLog {
         }
         if let list = value as? [Any] { return list.map { scrub($0, field: field, media: media) } }
         if let string = value as? String {
-            if field == "typed_tail" { return ["characters": string.count] }
+            if ["typed_text","card_showed"].contains(field) { return ["characters": string.count] }
             // A frame note travels as JSON inside the event's text.
-            if string.contains("\"typed_tail\"") {
+            if string.contains("\"typed_text\"") || string.contains("\"card_showed\"") {
                 guard let note = try? JSONSerialization.jsonObject(with: Data(string.utf8)) as? Object,
                       let clean = try? JSONSerialization.data(withJSONObject: scrub(note))
                 else { return ["bytes": string.utf8.count] }

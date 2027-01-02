@@ -12,75 +12,27 @@ import Testing
     #expect(!previous.contains(.leftMouseUp))
 }
 
-@Test @MainActor func reviewCancellationAtZero() async throws {
-    for mode in ["quiet", "voice", "button", "stalled"] {
-        let clock = ManualClock()
-        let decision = Decision(clock:clock)
-        let mic = ReviewAudio()
-        var fallbacks = 0
-        let task = Task {
-            await decision.ask { remaining in
-                if remaining == 0 { return await mic.quietThroughDeadline(clock:clock) }
-                return mic.quiet(at:clock.now)
-            } fallback: { fallbacks += 1 }
-        }
-        defer { task.cancel() }
-        func waitForSleep(_ duration: Duration) async throws {
-            for _ in 0..<5000 {
-                if clock.waiting(in:duration) { return }
-                await Task.yield()
-            }
-            throw CancellationError()
-        }
-        for _ in 0..<Decision.seconds {
-            try await waitForSleep(.seconds(1))
-            clock.advance(.milliseconds(950))
-            mic.observe(0,started:clock.now,decision:decision)
-            clock.advance(.milliseconds(50))
-        }
-        // The last quiet level was 50 ms old when the countdown reached zero.
-        try await waitForSleep(.milliseconds(10))
-        #expect(decision.pending)
-        switch mode {
-        case "button": decision.resolve(false,source:.button)
-        case "voice":
-            mic.observe(0.1,started:clock.now,decision:decision)
-            #expect(mic.interrupted)
-        case "quiet": mic.observe(0,started:clock.now,decision:decision)
-        default:
-            // A late callback for a request made before zero cannot authorize.
-            mic.observe(0,started:clock.now - .milliseconds(1),decision:decision)
-            clock.advance(.milliseconds(10))
-            try await waitForSleep(.milliseconds(10))
-            clock.advance(.milliseconds(190))
-            try await waitForSleep(.seconds(Decision.explicitSeconds))
-            #expect(decision.pending)
-            decision.respond("no")
-        }
-        clock.advance(.milliseconds(10))
-        #expect(await task.value == (mode == "quiet"))
-        #expect(fallbacks == (mode == "stalled" ? 1 : 0))
-        if mode == "voice" { #expect(decision.source == .voice) }
-        if mode == "button" { #expect(decision.source == .button) }
-    }
-}
-
-@Test(arguments:["hidden", "missing audio", "button"])
+// A Yes the user types on a timed card sends now. That card has no Yes button, so a yes from one approves
+// nothing and disarms the timer.
+// On a payment or deletion card the end of a countdown and Tab are no answer.
+@Test(arguments:["hidden", "typed", "button", "interrupted"])
 @MainActor func timedReviewRejectsManualApproval(_ mode: String) async throws {
-    let clock = ManualClock(), decision = Decision(clock:clock), mic = ReviewAudio()
-    let task = Task {
-        await decision.ask(countdown:{ _ in mic.quiet(at:clock.now) },visible:{ mode != "hidden" })
-    }
+    let clock = ManualClock(), decision = Decision(clock:clock)
+    let task = Task { await decision.ask(countdown:{ _ in mode != "hidden" }) }
     defer { task.cancel() }
-    let next: Duration = mode == "hidden" ? .milliseconds(16) : .seconds(1)
-    for _ in 0..<5000 where !clock.waiting(in:next) { await Task.yield() }
-    try #require(clock.waiting(in:next))
-    if mode == "button" { decision.resolve(true,source:.button) }
-    else { decision.respond(" YES ") }
-    // A rejected shortcut must also disarm the automatic send.
+    for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+    try #require(clock.waiting(in:.seconds(1)))
+    if mode == "typed" || mode == "hidden" { decision.respond(" YES ") }
+    else { decision.resolve(true,source:mode == "button" ? .button : .interrupted) }
     try #require(!decision.pending)
-    #expect(await task.value == false)
-    #expect(decision.source == .interrupted)
+    #expect(await task.value == (mode == "typed" || mode == "hidden"))
+    #expect(decision.source == (mode == "typed" || mode == "hidden" ? .typed : .interrupted))
+    for source in [Decision.Source.countdown,.tab] {
+        let payment = Task { await decision.ask() }
+        for _ in 0..<5000 where !decision.pending { await Task.yield() }
+        decision.resolve(true,source:source)
+        #expect(await payment.value == false)
+    }
     let manual = Task { await decision.ask() }
     defer { manual.cancel() }
     for _ in 0..<5000 where !decision.pending { await Task.yield() }

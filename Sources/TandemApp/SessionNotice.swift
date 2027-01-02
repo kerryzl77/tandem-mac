@@ -77,6 +77,10 @@ enum SessionNotice {
             case .controls: return "Tandem is covering the target. Move the bubble and try again."
             }
         }
+        #if DEBUG
+        if let refusal = error as? Confinement.Refusal { return refusal.description }
+        if let stop = error as? RehearsalMeter.Stop { return stop.description }
+        #endif
         switch error {
         case InputFailure.monitoring:
             return "Tandem can’t detect your input. Check Input Monitoring in Privacy & Security and reopen Tandem."

@@ -60,13 +60,6 @@ public enum Eval {
         }
         loop.beforeAct = { act in
             if check.privateWeb {
-                if drive != nil {
-                    for case .openApp(let name) in act.commands {
-                        guard spec.id != 3 || ["chrome","google chrome","com.google.chrome"].contains(name.lowercased()) else {
-                            throw Failure("Isolated browser only")
-                        }
-                    }
-                }
                 try check.browser.check(act, spec: spec)
             }
             else {
@@ -119,14 +112,13 @@ public enum Eval {
         var findState: FindState?
         defer { monitor.cancel() }
         do {
-            if drive != nil && spec.id == 3 { try check.browser.prepareChrome() }
-            else { try await check.prepare() }
+            try await check.prepare()
             if spec.verifier == "replaceDocument" { findState = FindState() }
             if let id = check.browser.preparedID {
                 log.write("local",["type":"private_start","windowID":id])
             }
             if permission { throw Failure("Permission required") }
-            let request: Request = try wav.map { .wav(try WaveDevice.load($0)) } ?? .text(drive != nil && spec.id == 3 ? spec.text.replacingOccurrences(of:"Safari",with:"Google Chrome") : spec.text)
+            let request: Request = try wav.map { .wav(try WaveDevice.load($0)) } ?? .text(spec.text)
             let limit = spec.seconds
             let watchdog = DispatchWorkItem { _exit(124) }
             DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(limit + 6), execute: watchdog)

@@ -101,18 +101,6 @@ struct WindowHistory {
         return app
     }
 
-    func prepareChrome() throws {
-        try record()
-        let id = "com.google.Chrome"
-        try prepareAlternate(id)
-        launched.insert(id)
-        observe()
-        guard let selected, selected == isolated[id], let number = ids.first else {
-            throw Failure("No isolated front window")
-        }
-        preparedID = number
-    }
-
     private func prepareAlternate(_ bundle: String) throws {
         if let app = isolated[bundle], !app.isTerminated {
             app.activate()
@@ -215,14 +203,14 @@ struct WindowHistory {
             case .wait: continue
             case .openApp(let name):
                 choices.append(name)
-                guard let bundle = bundles[name.lowercased()] else { try fail("Unverified browser launch") }
+                guard let bundle = bundles[name.lowercased()], spec.acceptsBrowser(bundle) else { try fail("Unverified browser launch") }
                 if bundle == "com.google.Chrome" || bundle == "org.chromium.Chromium" {
                     try prepareAlternate(bundle)
                 }
                 launched.insert(bundle)
             default:
                 guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
-                      bundles.values.contains(bundle),
+                      bundles.values.contains(bundle), spec.acceptsBrowser(bundle),
                       !(bundle == "com.google.Chrome" && original[app.processIdentifier] != nil)
                 else { try fail("No eligible browser in front") }
                 if let (number, _) = siteSheet(app) {

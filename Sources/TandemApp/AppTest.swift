@@ -197,7 +197,24 @@ import TandemSession
         let result = try await c.run(.wav(WaveDevice.load(file.appendingPathExtension("wav"))),key:key,seconds:60)
         let answer = reply.isEmpty ? result : reply
         try write(["answer":answer,"buffers":loop.renderedBuffers,"seconds":log.seconds,"usd":log.usd,
-                   "pass":loop.renderedBuffers > 0 && (answer.contains("4") || answer.lowercased().contains("four"))])
+                   "pass":loop.renderedBuffers > 0 && Self.voiceAnswerMatches(answer)])
+    }
+    // Debug arithmetic smoke test. A digit inside a different number or word
+    // cannot demonstrate a correct response.
+    static func voiceAnswerMatches(_ answer: String) -> Bool {
+        let punctuation = CharacterSet(charactersIn: ".,!?…:;。！？“”‘’()")
+        let words = answer.split(whereSeparator: { $0.isWhitespace }).map {
+            String($0).trimmingCharacters(in: punctuation).lowercased()
+        }.filter { !$0.isEmpty }
+        // The smoke input asks for the sum of two and two. Permit the
+        // repeated operands but never a competing numerical answer.
+        guard let last = words.last, last == "4" || last == "four" else { return false }
+        let numbers = NumberFormatter()
+        numbers.locale = Locale(identifier:"en_US")
+        numbers.numberStyle = .spellOut
+        guard !words.dropLast().contains(where:{ $0.contains(where: \.isNumber) && Double($0) == nil }) else { return false }
+        let prior = words.dropLast().compactMap { Double($0) ?? numbers.number(from:$0)?.doubleValue }
+        return prior.isEmpty || prior == [2, 2]
     }
     private func fixture() throws -> (pid_t, CGRect) {
         let data = try Data(contentsOf:file.appendingPathExtension("fixture"))
@@ -235,8 +252,9 @@ import TandemSession
         try await capture.start()
         let record = try capture.shot(bridge:bridge).0
         try await capture.stop()
-        let command: Command = click ? .click(x:x,y:y,button:.left,count:1) : .key(["return"])
-        let act = Act(frameID:record.id,commands:[command])
+        let command: Object = click ? ["do":"click","x":x,"y":y] : ["do":"key","chord":"return"]
+        let call: Object = ["frame_id":record.id,"effect":"external","commands":[command]]
+        let act = try JSONDecoder().decode(Act.self,from:JSONSerialization.data(withJSONObject:call))
         let ticket = executor.generation
         let first = await bridge.run(act,ticket:ticket)
         guard first.results == [.confirm], executor.postedCount == 0 else {

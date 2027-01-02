@@ -61,14 +61,14 @@ Choose one option, then click **Done**.
 
 ### 4. Start a session
 
-Close anything private on your main display. Open a blank TextEdit document there.
+Close private windows on every display. Open a blank TextEdit document there.
 
-- **Speak.** Click the purple bubble <img src="docs/setup/bubble.png" width="22" alt="Tandem">. Wait for “Speak or type a request.” Try the [dinner example](#tandem-for-mac).
+- **Speak.** Click the purple bubble <img src="docs/setup/bubble.png" width="22" alt="Tandem">. Wait for **Listening**. Try the [dinner example](#tandem-for-mac).
 - **Type.** Right-click the bubble, turn off **Voice**, then click the bubble. You’ll get text replies only.
 
 ## Stay in control
 
-Speak or type to change a request. Move the pointer or type in another app to take over. Tandem may resume on its own when you pause.
+Speak or type to change a request. Move the pointer or type in another app to interrupt ordinary work. During a send countdown, use Esc to cancel. Tandem may resume on its own when you pause.
 
 - Click the **microphone** to mute yourself. Screen sharing and spoken replies continue.
 - Click the **square stop button** or press **Esc** twice within one second to end the session. If you leave it running, screen sharing continues and you may still be charged.
@@ -79,15 +79,17 @@ Speak or type to change a request. Move the pointer or type in another app to ta
 
 <p><img src="docs/setup/countdown.png" width="248" alt="Send to Robin with three seconds left. Tab to send, Esc cancels."></p>
 
-Check the recipient and draft in the chat. The timer usually runs for five seconds and can last up to ten. Press **Tab** to send early or **Esc** to cancel. With the mic on, speech or a loud sound can cancel the send.
-
-Tandem can skip the timer if you ask in writing and include the exact recipient and message.
+Check the destination and contents. Messages, posts and requests to another agent use a five-second countdown, including when you supplied the exact text. **Tab** sends early. **Esc** cancels the pending send. Moving the pointer alone leaves the timer running. Spoken corrections can arrive too late, so use the keyboard when timing matters. Check the destination before retrying an uncertain send.
 
 **A Yes/No prompt means Tandem needs your approval.**
 
 <p><img src="docs/setup/approval.png" width="364" alt="Tandem asks whether to click Delete in Notes. Yes and No expire after 15 seconds."></p>
 
-For actions like deleting a note, click **Yes** to approve or **No** to decline. You can also type your answer and press Return. Voice and Tab can’t approve it. If you don’t answer within 15 seconds, Tandem skips the action.
+For payments and deletions, click **Yes** to approve or **No** to decline. You can also type your answer and press Return. Voice and Tab can’t approve it. If you don’t answer within 15 seconds, Tandem skips the action.
+
+### Current limitations
+
+Verify the result in the destination app, especially after a connection change or when resuming a task. A previous receipt can look like a new one. In mock checkout tests we observed both a missing receipt and two receipts during overlapping input. Avoid real payments while these cases are under investigation. See [planned improvements](docs/future-improvements.md).
 
 ## Privacy
 

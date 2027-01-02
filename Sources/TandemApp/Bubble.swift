@@ -1,7 +1,8 @@
 import AppKit
 import TandemInput
+import TandemSession
 
-final class Panel: NSPanel {
+final class Panel: AppWindow {
     var stopShortcut: (() -> Void)?
     private var tabMonitor: Any?
     private var reviewStarted = TimeInterval.infinity
@@ -69,6 +70,9 @@ final class Panel: NSPanel {
 }
 
 private final class RequestField: NSTextField {
+    var typed: () -> Void = {}
+    // A key, a paste, an input method or dictation. Never Tandem's own change.
+    override func textDidChange(_ notification: Notification) { super.textDidChange(notification); typed() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEnabled }
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
@@ -131,8 +135,10 @@ private final class Orb: NSView {
 @MainActor final class SendCountdown: NSView {
     private let ring = CAShapeLayer()
     private var duration = Decision.seconds
-    private let title = NSTextField(labelWithString:"")
-    private let hint = NSTextField(labelWithString:"Tab to send  ·  Esc to cancel")
+    private let preview = NSScrollView()
+    private let title = NSTextField(wrappingLabelWithString:"")
+    private let hint = NSTextField(labelWithString:"Esc cancels")
+    var tabWorks = false        // Whether macOS gave Tandem the Tab key for this card.
     private let cancel = NSButton()
     var onCancel: () -> Void = {}
 
@@ -149,21 +155,22 @@ private final class Orb: NSView {
             shape.strokeColor = NSColor.white.withAlphaComponent(shape === ring ? 1 : 0.25).cgColor
             layer?.addSublayer(shape)
         }
-        for field in [title,hint] {
-            addSubview(field)
-            field.lineBreakMode = .byTruncatingTail
-            field.textColor = .white
-        }
-        title.font = .systemFont(ofSize:13,weight:.semibold)
-        title.frame = NSRect(x:43,y:33,width:169,height:18)
+        preview.drawsBackground = false
+        preview.hasVerticalScroller = true
+        preview.scrollerStyle = .overlay
+        preview.autohidesScrollers = true
+        preview.documentView = title
+        addSubview(preview)
+        title.font = .systemFont(ofSize:12,weight:.medium)
+        title.textColor = .white
+        addSubview(hint)
+        hint.textColor = .white
         hint.font = .systemFont(ofSize:11,weight:.medium)
-        hint.frame = NSRect(x:43,y:14,width:175,height:16)
-        cancel.frame = NSRect(x:213,y:17,width:30,height:30)
         cancel.isBordered = false
-        cancel.image = NSImage(systemSymbolName:"xmark",accessibilityDescription:"Cancel send")
+        cancel.image = NSImage(systemSymbolName:"xmark",accessibilityDescription:"Cancel action")
         cancel.imagePosition = .imageOnly
         cancel.contentTintColor = .white
-        cancel.setAccessibilityLabel("Cancel send")
+        cancel.setAccessibilityLabel("Cancel action")
         cancel.target = self
         cancel.action = #selector(cancelSend)
         cancel.sendAction(on:.leftMouseDown)
@@ -173,9 +180,20 @@ private final class Orb: NSView {
     @objc private func cancelSend() { onCancel() }
 
     func start(_ label: String, seconds: Int = Decision.seconds) {
-        let destination = label.split(separator:"\n").first.map(String.init) ?? "Send"
-        title.stringValue = destination
-        title.setAccessibilityLabel(label)
+        // Show the observed action, recipient, file and draft together. Keep
+        // short reviews compact and let long text scroll without taking focus.
+        title.stringValue = label.isEmpty ? "Review action" : label
+        let width: CGFloat = title.intrinsicContentSize.width > 169 || title.stringValue.split(separator:"\n").count > 2 ? 412 : 248
+        let contentWidth = width - 79
+        let textHeight = ceil(title.cell?.cellSize(forBounds:NSRect(x:0,y:0,width:contentWidth,height:10000)).height ?? 32)
+        let height = max(64,min(textHeight + 32,164))
+        setFrameSize(NSSize(width:width,height:height))
+        preview.frame = NSRect(x:43,y:24,width:contentWidth,height:height-30)
+        title.frame = NSRect(x:0,y:0,width:contentWidth,height:max(textHeight,preview.bounds.height))
+        preview.contentView.scroll(to:.zero)
+        hint.frame = NSRect(x:43,y:6,width:width-55,height:16)
+        cancel.frame = NSRect(x:width-35,y:height-41,width:30,height:30)
+        title.setAccessibilityLabel(title.stringValue)
         title.toolTip = label
         let sweep = CABasicAnimation(keyPath:"strokeEnd")
         sweep.fromValue = 1
@@ -192,7 +210,7 @@ private final class Orb: NSView {
         CATransaction.setDisableActions(true)
         ring.strokeEnd = CGFloat(seconds) / CGFloat(duration)
         CATransaction.commit()
-        hint.stringValue = "\(seconds)s  ·  Tab to send  ·  Esc cancels"
+        hint.stringValue = "\(seconds)s  ·  " + (tabWorks ? "Tab to proceed  ·  " : "") + "Esc cancels"
     }
     func reset() {
         ring.removeAllAnimations()
@@ -202,11 +220,10 @@ private final class Orb: NSView {
     }
 }
 
-@MainActor final class Bubble: NSObject {
+@MainActor final class Bubble: NSObject, NSWindowDelegate {
     private let ball = Panel(width:44,height:44), panel = Panel(width:260,height:42)
-    private let note = Panel(width:368,height:80)
-    private let noteView = NSTextView()
-    private let noteScroll = NSScrollView()
+    private var cards = [NoteCard]()
+    private var targets = [CGRect]()
     private let bar = NSView()
     private let reviewPanel = Panel(width:248,height:64)
     private let sendCountdown = SendCountdown()
@@ -217,25 +234,32 @@ private final class Orb: NSView {
     private var shortStatus = ""
     private var retainedAnswer: String?
     private var hasDetail = false
-    private var noteOpen = false
     private var barY: CGFloat = 0
     private let orb = Orb()
     private let preferences: UserDefaults
     private static let location = "bubbleOrigin"
 
-    static func taskTitle(_ text: String?) -> String {
+    // One line of the compact box. more: other open tasks, always readable after a shortened title.
+    static func taskTitle(_ text: String?, more: Int = 0) -> String {
         let words = (text ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
-        let font = NSFont.systemFont(ofSize:14)
+        let count = more > 0 ? " · +\(more) more" : ""
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes:[.font:statusFont]).width }
         var title = String(words.prefix(120))
         if title.isEmpty { return "Working on your Mac…" }
-        let limit: CGFloat = 307
-        while !title.isEmpty && (title as NSString).size(withAttributes:[.font:font]).width > limit {
-            title.removeLast()
-        }
-        return title == words ? title : title + "…"
+        let limit = 224 - width(count)
+        while !title.isEmpty && width(title) > limit { title.removeLast() }
+        return (title == words ? title : title + "…") + count
     }
+    private static let statusFont = NSFont.systemFont(ofSize:12,weight:.medium)
 
+    #if DEBUG
+    var savesPosition = true
+    var home: NSWindow { ball }
+    #endif
     private func rememberPosition() {
+        #if DEBUG
+        guard savesPosition else { return }
+        #endif
         preferences.set(NSStringFromPoint(ball.frame.origin),forKey:Self.location)
     }
     private let input = RequestField()
@@ -244,15 +268,17 @@ private final class Orb: NSView {
     private var scroll: NSScrollView!
     private var microphone: NSButton!, speak: NSButton!
     private var closeButton: NSButton!
+    private var hovering = false
     // True after "×" hides the composer. Only a deliberate open or an approval shows it again.
     private(set) var minimized = false
-    var editing: Bool { panel.isKeyWindow }
+    var editing: Bool { panel.hasKeys }
     var reviewShortcut: (() -> Void)? {
         get { panel.reviewShortcut }
         set { panel.reviewShortcut = newValue }
     }
     private var phase = Phase.idle
     private var active = false, confirming = false
+    private var parkedDraft: String?
     private var showingPrompt = false
     var toggleMic: () -> Void = {}
     private var stop: NSButton!, yes: NSButton!, no: NSButton!, setup: NSButton!
@@ -264,8 +290,12 @@ private final class Orb: NSView {
     var start: () -> Void = {}
     var cancel: (String) -> Void = { _ in }
     var answer: (Bool) -> Void = { _ in }
+    var card: () -> Int = { 0 }             // Which card is open. Every card has its own number.
+    private var pressedCard: Int?           // The card on which the mouse went down on Yes.
     var send: (String) -> Void = { _ in }
     var accepts: () -> Bool = { true }
+    var typed: () -> Void = {}              // The user changed the words in the field.
+    var writing: () -> Bool = { false }     // The user is typing in it right now.
     /// Called by "×" after the composer hides. The Controller ends the session here.
     var close: () -> Void = {}
     /// Called by the idle mic button to start a voice session.
@@ -278,7 +308,7 @@ private final class Orb: NSView {
         sendCountdown.onCancel = { [weak self] in self?.decline() }
         ball.contentView = orb
         orb.clicked = { [weak self] in self?.start() }
-        orb.moved = { [weak self] in self?.position(); self?.rememberPosition() }
+        orb.moved = { [weak self] in self?.position(); self?.layoutCards(); self?.rememberPosition() }
         let area = NSScreen.screens[0].visibleFrame
         ball.setFrameOrigin(NSPoint(x:area.maxX-70,y:area.minY+72))
         if let saved = preferences.string(forKey:Self.location) {
@@ -297,30 +327,9 @@ private final class Orb: NSView {
             view.fill(grey,radius:14)
         }
         bar.layer?.cornerRadius = 19
-        let page = NSView()
-        note.contentView = page
-        page.fill(NSColor(rgb:0x34353B),radius:16)
-        note.isMovableByWindowBackground = true
-        page.addSubview(noteScroll)
-        noteScroll.hasVerticalScroller = true
-        noteScroll.autohidesScrollers = true
-        noteScroll.drawsBackground = false
-        noteView.drawsBackground = false
-        noteView.textColor = .white
-        noteView.font = .systemFont(ofSize:15,weight:.medium)
-        noteView.isEditable = false
-        noteView.isRichText = false
-        noteView.isVerticallyResizable = true
-        noteView.autoresizingMask = [.width]
-        noteView.textContainer?.widthTracksTextView = true
-        noteScroll.documentView = noteView
-        let dismiss = page.button("×",self,#selector(hideNote),332,8,28)
-        dismiss.isBordered = false
-        dismiss.image = NSImage(systemSymbolName:"xmark",accessibilityDescription:"Dismiss")
-        dismiss.imagePosition = .imageOnly
-        dismiss.contentTintColor = .white
-        dismiss.setAccessibilityLabel("Dismiss on-screen text")
-        dismiss.autoresizingMask = [.minYMargin]
+        panel.delegate = self
+        NotificationCenter.default.addObserver(self,selector:#selector(screensChanged),
+            name:NSApplication.didChangeScreenParametersNotification,object:nil)
         heading = v.label("Idle",14,154,140,14,.semibold)
         microphone = v.button("Mute",self,#selector(micClicked),160,145,116)
         microphone.imagePosition = .imageLeading
@@ -328,11 +337,14 @@ private final class Orb: NSView {
         // The square Stop. Its title stays "Stop" for code and the screen reader; only the symbol is drawn.
         stop = v.button("Stop",self,#selector(halt),278,145,38)
         stop.image = NSImage(systemSymbolName:"stop.fill",accessibilityDescription:"Stop")
+        // Stop acts when the mouse goes down. Its release does nothing.
+        stop.sendAction(on:.leftMouseDown)
         stop.imagePosition = .imageOnly
         stop.contentTintColor = Phase.error.color
         stop.toolTip = "Stop Tandem (⌘⇧.)"
         stop.setAccessibilityLabel("Stop Tandem")
         closeButton = v.button("×",self,#selector(closeClicked),320,145,38)
+        closeButton.sendAction(on:.leftMouseDown)
         closeButton.toolTip = "Close Tandem and end the session"
         closeButton.setAccessibilityLabel("Close and stop")
         closeButton.isHidden = true
@@ -355,6 +367,7 @@ private final class Orb: NSView {
         input.setAccessibilityLabel("Talk or type")
         input.target = self
         input.action = #selector(entered)
+        input.typed = { [weak self] in self?.typed() }
         input.cell?.sendsActionOnEndEditing = false
         speak = v.button("Speak",self,#selector(speakClicked),274,13,78)
         speak.image = NSImage(systemSymbolName:"mic.fill",accessibilityDescription:nil)
@@ -379,6 +392,10 @@ private final class Orb: NSView {
                             .foregroundColor:button === yes ? NSColor.ink : NSColor.white])
         }
         yes.setAccessibilityLabel("Approve")
+        (yes as? ActionButton)?.held = { [weak self] down in
+            guard let self else { return }
+            pressedCard = down ? card() : nil
+        }
         heading.isHidden = true
         scroll.drawsBackground = false
         output.drawsBackground = false
@@ -389,7 +406,7 @@ private final class Orb: NSView {
         input.font = .systemFont(ofSize:13,weight:.semibold)
         input.focusRingType = .none
         taskLabel.textColor = .white
-        taskLabel.font = .systemFont(ofSize:12,weight:.medium)
+        taskLabel.font = Self.statusFont
         taskLabel.alignment = .center
         for button in [microphone!,stop!,speak!,closeButton!] {
             button.isBordered = false
@@ -404,7 +421,8 @@ private final class Orb: NSView {
         render(.idle,nil)
     }
     func position() {
-        let area = ball.screen?.visibleFrame ?? NSScreen.screens[0].visibleFrame
+        let screen = anchor.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
+        let area = (screen ?? ball.screen)?.visibleFrame ?? NSScreen.screens[0].visibleFrame
         let top = anchor ?? CGPoint(x:area.midX,y:area.maxY-10)
         let size = panel.frame.size
         panel.setFrameOrigin(CGPoint(x:max(area.minX,min(area.maxX-size.width,top.x-size.width/2)),
@@ -419,35 +437,109 @@ private final class Orb: NSView {
             if !focus && !panel.acceptsText { panel.makeFirstResponder(nil) }
             if focus { panel.acceptsText = true; panel.makeKey(); panel.makeFirstResponder(input) }
         } else { panel.orderOut(nil); ball.orderFrontRegardless(); hover(false) }
+        layoutCards()
     }
 
-    @objc func hideNote() {
-        noteOpen = false
-        note.orderOut(nil)
-        noteView.string = ""
+    private func visible(_ card: NoteCard) -> Bool {
+        #if DEBUG
+        if renderOffscreen { return card.parkedArea == nil }
+        #endif
+        return card.panel.isVisible
     }
-    @discardableResult func showNote(_ text: String) -> Bool {
-        let area = panel.screen?.visibleFrame ?? NSScreen.screens[0].visibleFrame
-        let height = Self.textHeight(text,width:310,font:noteView.font!,maxHeight:min(330,area.height*0.5))
-        note.setContentSize(NSSize(width:368,height:height+28))
-        noteScroll.frame = NSRect(x:10,y:14,width:320,height:height)
-        noteView.frame = noteScroll.contentView.bounds
-        noteView.string = text
-        noteView.scrollToBeginningOfDocument(nil)
-        if !noteOpen {
-            note.setFrameOrigin(CGPoint(x:area.maxX-384,y:area.minY+32))
+
+    private var controls: [CGRect] {
+        [panel,ball,reviewPanel].filter(\.isVisible).map(\.frame)
+    }
+    private func area(for card: NoteCard) -> CGRect {
+        if let area = card.parkedArea, NSScreen.screens.contains(where:{ $0.visibleFrame == area }) { return area }
+        return (card.panel.isVisible ? card.panel.screen : nil)?.visibleFrame
+            ?? panel.screen?.visibleFrame ?? ball.screen?.visibleFrame ?? NSScreen.screens[0].visibleFrame
+    }
+    private func place(_ card: NoteCard, text: String, anchor: ScratchpadAnchor, exact: Bool) -> Bool {
+        let area = area(for:card)
+        let others = cards.filter { $0 !== card && visible($0) }.map { $0.panel.frame }
+        guard let frame = CardLayout.frame(card.size(text,in:area),in:area,anchor:anchor,
+                                           drag:card.drag,avoiding:controls+others+targets),
+              !exact || anchor == .automatic || CardLayout.actual(frame,in:area) == anchor else { return false }
+        card.anchor = anchor
+        card.apply(frame,text:text)
+        return true
+    }
+
+    @discardableResult func scratchpad(_ operation: ScratchpadCommand) -> [ScratchpadCard]? {
+        // A local dismissal during an action must keep its pending targets clear.
+        switch operation {
+        case .status, .dismiss: break
+        default: targets = []
         }
-        note.orderFrontRegardless()
-        noteOpen = note.isVisible
-        return noteOpen
+        switch operation {
+        case .add(let id,let text,let anchor):
+            guard !cards.contains(where:{ $0.id == id }) else { return nil }
+            let card = NoteCard(id:id,anchor:anchor)
+            guard place(card,text:text,anchor:anchor,exact:true) else { return nil }
+            card.dismiss = { [weak self] in self?.scratchpad(.dismiss(id:id)) }
+            card.panel.delegate = self
+            if !visible(card) { card.panel.orderFrontRegardless() }
+            guard visible(card) else { return nil }
+            cards.append(card)
+        case .replace(let id,let text):
+            guard let card = cards.first(where:{ $0.id == id }),
+                  place(card,text:text,anchor:card.anchor,exact:false) else { return nil }
+        case .move(let id,let anchor):
+            guard let card = cards.first(where:{ $0.id == id }),
+                  place(card,text:card.text,anchor:anchor,exact:true) else { return nil }
+            card.drag = nil
+        case .dismiss(let id):
+            guard let index = cards.firstIndex(where:{ $0.id == id }) else { return nil }
+            cards.remove(at:index).panel.orderOut(nil)
+            layoutCards()
+        case .clear:
+            for card in cards { card.panel.orderOut(nil) }
+            cards.removeAll()
+        case .status: break
+        }
+        return cards.filter { visible($0) }.map {
+            ScratchpadCard(id:$0.id,text:$0.text,anchor:CardLayout.actual($0.panel.frame,in:area(for:$0)))
+        }
     }
+
+    // Re-evaluate occupied space whenever controls, display geometry or
+    // the pointer batch change. Manual drags supersede the previous anchor.
+    private func layoutCards() {
+        guard !cards.isEmpty else { return }
+        for screen in NSScreen.screens {
+            let area = screen.visibleFrame
+            let group = cards.filter { self.area(for:$0) == area }
+            if group.allSatisfy({ visible($0) && place($0,text:$0.text,anchor:$0.anchor,exact:false) }) { continue }
+            for (card,frame) in CardLayout.reflow(group,in:area,avoiding:controls+targets) {
+                // If even one line cannot fit, leave the card out of visible
+                // status until the next layout can bring it back safely.
+                card.parkedArea = frame == nil ? area : nil
+                guard let frame else { card.panel.orderOut(nil); continue }
+                card.apply(frame)
+                if !visible(card) { card.panel.orderFrontRegardless() }
+            }
+        }
+    }
+    func windowDidMove(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === panel { layoutCards(); return }
+        guard let card = cards.first(where:{ $0.panel === window }), !card.placing, card.placed != window.frame else { return }
+        // Programmatic moves returned above. A user drag supersedes the batch.
+        targets = []
+        card.anchor = .custom
+        card.drag = CGPoint(x:window.frame.minX,y:window.frame.maxY)
+        layoutCards()
+    }
+    @objc private func screensChanged() { layoutCards() }
+
     static func textHeight(_ text: String, width: CGFloat, font: NSFont, maxHeight: CGFloat) -> CGFloat {
         let rect = (text as NSString).boundingRect(with:NSSize(width:width,height:10000),
                 options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font])
         return min(maxHeight,max(22,ceil(rect.height)+4))
     }
     func releaseFocus() {
-        let wasKey = panel.isKeyWindow
+        let wasKey = panel.hasKeys
         panel.makeFirstResponder(nil)
         if wasKey { panel.orderOut(nil) }
         panel.acceptsText = false
@@ -467,15 +559,16 @@ private final class Orb: NSView {
         minimized = true
         panel.acceptsText = false
         panel.orderOut(nil)
-        hideNote()
+        scratchpad(.clear)
         ball.orderFrontRegardless()
         hover(false)
         close()
     }
     func reveal() { minimized = false; show() }
-    /// The pointer entered or left the composer. "×" shows only while it is inside.
+    /// The pointer entered or left the composer. "×" shows only while it is inside, and always once a session has ended.
     func hover(_ inside: Bool) {
-        closeButton.isHidden = !inside
+        hovering = inside
+        closeButton.isHidden = !inside && (active || confirming)
     }
     private func layoutBottomRow() {
         let unconfigured = requestSetup != nil
@@ -488,32 +581,35 @@ private final class Orb: NSView {
         let h = hasDetail ? Self.textHeight(output.string,width:322,font:output.font!,maxHeight:156) : 0
         let below: CGFloat = confirming ? 42 : 0
         let showBadge = !taskLabel.isHidden && !confirming
-        barY = hasDetail ? below+h+24 : showBadge ? 32 : 0
+        let line: CGFloat = showBadge ? 30 : 0       // The status line stays under a written answer.
+        barY = hasDetail ? line+below+h+24 : showBadge ? 32 : 0
         if panel.isVisible, panel.frame.width > 0 {
             anchor = CGPoint(x:panel.frame.midX,y:panel.frame.maxY)
         }
         let y = barY
         panel.setContentSize(NSSize(width:width,height:y+44))
         bar.frame = NSRect(x:mid-124,y:y,width:248,height:38)
-        closeButton.frame = NSRect(x:mid-134,y:y+22,width:22,height:22)
         stop.frame = NSRect(x:mid+90,y:y+4,width:30,height:30)
         microphone.frame = NSRect(x:mid+58,y:y+4,width:30,height:30)
-        speak.frame = stop.frame
+        // Once a session has ended, "×" is where Stop was. A repeated press closes the composer and never starts a session.
+        speak.frame = microphone.frame
+        closeButton.frame = speak.isHidden ? NSRect(x:mid-134,y:y+22,width:22,height:22) : stop.frame
+        hover(hovering)
         setup.frame = NSRect(x:mid+40,y:y,width:78,height:38)
         input.frame = NSRect(x:mid-110,y:y+8,width:setup.isHidden ? 164 : 142,height:20)
         no.frame = NSRect(x:mid-94,y:4,width:90,height:34)
         yes.frame = NSRect(x:mid+4,y:4,width:90,height:34)
         detail.isHidden = !hasDetail
         scroll.isHidden = !hasDetail
-        detail.frame = NSRect(x:4,y:0,width:width-8,height:below+h+18)
-        scroll.frame = NSRect(x:14,y:below+9,width:width-28,height:h)
+        detail.frame = NSRect(x:4,y:line,width:width-8,height:below+h+18)
+        scroll.frame = NSRect(x:14,y:line+below+9,width:width-28,height:h)
         if hasDetail { output.frame.size.width = scroll.contentSize.width }
-        badge.isHidden = !showBadge || hasDetail
+        badge.isHidden = !showBadge
         taskLabel.isHidden = badge.isHidden
         let w = min(width-8,ceil(taskLabel.intrinsicContentSize.width)+24)
         badge.frame = NSRect(x:mid-w/2,y:0,width:w,height:26)
         taskLabel.frame = NSRect(x:mid-w/2+8,y:4,width:w-16,height:18)
-        if panel.isVisible { position() }
+        if panel.isVisible { position(); layoutCards() }
     }
 
     func rememberAnswer(_ answer: String?) {
@@ -528,13 +624,13 @@ private final class Orb: NSView {
     func showReviewMic(listening: Bool) {
         guard !microphone.isHidden else { return }
         microphone.image = NSImage(systemSymbolName:listening ? "mic.fill" : "mic.slash.fill",accessibilityDescription:nil)
-        microphone.toolTip = listening ? "Speaking cancels this send" : "Microphone off during confirmation"
+        microphone.toolTip = listening ? "Microphone on" : "Microphone muted"
         microphone.setAccessibilityLabel(microphone.toolTip)
         microphone.imagePosition = .imageOnly
     }
+    func showTab(works: Bool) { sendCountdown.tabWorks = works }
     func requireExplicitReview(_ label: String) {
         guard confirming else { return }
-        showReviewMic(listening:false)
         // Preserve a partially typed answer and the same decision.
         output.string = label + "\n\(Decision.explicitHint)"
         input.placeholderAttributedString = NSAttributedString(string:"Type yes or no",
@@ -547,25 +643,26 @@ private final class Orb: NSView {
         let area = target.flatMap { p in NSScreen.screens.first { $0.frame.contains(p) } }?.visibleFrame
             ?? panel.screen?.visibleFrame ?? NSScreen.screens[0].visibleFrame
         let p = target ?? CGPoint(x:panel.frame.midX,y:panel.frame.minY)
-        let x = min(max(p.x-124,area.minX+6),area.maxX-254)
-        let y = p.y-76 >= area.minY ? p.y-76 : min(p.y+12,area.maxY-70)
-        reviewPanel.setFrameOrigin(CGPoint(x:x,y:y))
+        sendCountdown.tabWorks = false
         sendCountdown.start(label,seconds:seconds)
+        let size = sendCountdown.bounds.size
+        let x = min(max(p.x-size.width/2,area.minX+6),area.maxX-size.width-6)
+        let below = p.y-size.height-12
+        let y = below >= area.minY ? below : min(p.y+12,area.maxY-size.height-6)
+        reviewPanel.setFrame(NSRect(origin:CGPoint(x:x,y:y),size:size),display:false)
         reviewPanel.orderFrontRegardless()
+        layoutCards()
     }
     func endCountdown() {
         reviewPanel.orderOut(nil)
+        layoutCards()
         sendCountdown.reset()
     }
-    // Only active editing takes control. A parked question is independent
-    // of the message in the target app and must survive the countdown.
-    var canShowCountdown: Bool { !panel.isKeyWindow }
-    func countdown(_ seconds: Int) -> Bool {
-        guard reviewPanel.isVisible, reviewPanel.occlusionState.contains(.visible),
-              canShowCountdown else { return false }
-        sendCountdown.tick(seconds)
-        return true
+    var explicitReviewVisible: Bool {
+        confirming && panel.isVisible && panel.occlusionState.contains(.visible)
+            && !yes.isHidden && !no.isHidden && yes.isEnabled && no.isEnabled
     }
+    @discardableResult func countdown(_ seconds: Int) -> Bool { sendCountdown.tick(seconds); return true }
 
     func showQuitNotice() {
         let notice = "Updates can proceed after the session ends. Run the installer again then."
@@ -578,15 +675,17 @@ private final class Orb: NSView {
     }
 
     func showMicrophone(muted: Bool?, confirming: Bool) {
-        let silent = muted == true || confirming
+        let silent = muted == true
         microphone.isHidden = muted == nil
         microphone.isEnabled = !confirming && muted != nil
-        microphone.title = confirming ? "Muted" : silent ? "Unmute" : "Mute"
+        microphone.title = silent ? "Unmute" : "Mute"
         microphone.image = NSImage(systemSymbolName:silent ? "mic.slash.fill" : "mic.fill",accessibilityDescription:nil)
         microphone.imagePosition = .imageOnly
-        microphone.toolTip = confirming ? "Microphone off during confirmation" :
+        // The microphone stays as it is while a card is open.
+        let state = silent ? "Microphone muted" : "Microphone on"
+        microphone.toolTip = confirming ? state :
             silent ? "Unmute microphone" : "Mute microphone and keep listening to replies"
-        microphone.setAccessibilityLabel(confirming ? "Microphone off during confirmation" :
+        microphone.setAccessibilityLabel(confirming ? state :
             silent ? "Unmute microphone" : "Mute microphone")
         let showMuted = phase == .listening && muted == true
         let typed = phase == .listening && muted == nil
@@ -602,13 +701,23 @@ private final class Orb: NSView {
     }
 
     // A nil message shows the live prompt. Toggling mute must preserve an answer.
-    // `title` is the current task's title. It shows only while a session is active.
+    // `title` is the line for the current task and `goal` its full title, shown on hover. Only while a session is active.
     func render(_ phase: Phase, _ message: String?, confirming: Bool = false, active: Bool = false,
-                paused: Bool = false, microphoneMuted: Bool? = nil, title: String? = nil) {
+                paused: Bool = false, microphoneMuted: Bool? = nil, title: String? = nil, goal: String? = nil) {
         requestSetup = nil
         if !active { retainedAnswer = nil }
         self.phase = phase
         self.active = active
+        // A review owns its Yes/No field only while it is open. A refresh
+        // must preserve both the parked request and the answer in progress.
+        if confirming && !self.confirming {
+            parkedDraft = input.stringValue
+            input.stringValue = ""
+        } else if !confirming && self.confirming {
+            // Without an earlier draft the field stays untouched, so a letter being composed survives.
+            if parkedDraft?.isEmpty == false || newWords.isEmpty { setDraft(unsentRequest) }
+            parkedDraft = nil
+        }
         self.confirming = confirming
         let task = active ? (title ?? "").split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ") : ""
         shortStatus = phase == .acting ? message ?? task : task
@@ -616,7 +725,7 @@ private final class Orb: NSView {
             shortStatus = message == "Working on your request…" ? "" : message ?? ""
         }
         taskLabel.stringValue = shortStatus
-        taskLabel.toolTip = task.isEmpty ? nil : task
+        taskLabel.toolTip = task.isEmpty ? nil : goal ?? task
         taskLabel.setAccessibilityLabel(shortStatus.isEmpty ? nil : shortStatus)
         taskLabel.isHidden = shortStatus.isEmpty
         let answer = active && !confirming && !paused ? retainedAnswer : nil
@@ -636,7 +745,7 @@ private final class Orb: NSView {
             active && microphoneMuted == true ? "Mic muted" : active ? "Control computer" : "Type a request"
         input.placeholderAttributedString = NSAttributedString(string:placeholder,
             attributes:[.foregroundColor:NSColor.white.withAlphaComponent(0.94),.font:input.font!])
-        if confirming || !active { input.stringValue = "" }
+        if !active { input.stringValue = "" }
         panel.stopShortcut = active ? { [weak self] in self?.cancel(PanelKeys.periodStop) } : nil
         stop.isHidden = !active
     }
@@ -644,26 +753,36 @@ private final class Orb: NSView {
         CGPoint(x:point.x > area.midX ? area.minX+20 : area.maxX-64,
                 y:point.y > area.midY ? area.minY+40 : area.maxY-200)
     }
-    func clear(_ point: CGPoint) -> Bool {
-        let target = Displays.toAppKit(point)
-        guard let area = NSScreen.screens.first(where:{ $0.frame.contains(target) })?.visibleFrame else { return false }
+    func clear(_ points: [CGPoint]) -> Bool {
+        targets = points.map(Displays.toAppKit).map { CGRect(x:$0.x,y:$0.y,width:1,height:1) }
+        let oldFrames = cards.filter { visible($0) }.map { $0.panel.frame }
         var moved = false
-        for window in [note,panel,ball] where window.isVisible && window.frame.contains(target) {
-            let x = target.x > area.midX ? area.minX+12 : area.maxX-window.frame.width-12
-            let y = target.y > area.midY ? area.minY+12 : area.maxY-window.frame.height-12
-            window.setFrameOrigin(CGPoint(x:x,y:y))
+        for window in [panel,ball] where window.isVisible && targets.contains(where:window.frame.intersects) {
+            guard let area = window.screen?.visibleFrame,
+                  let frame = CardLayout.frame(window.frame.size,in:area,anchor:.custom,
+                      drag:CGPoint(x:window.frame.minX,y:window.frame.maxY),avoiding:targets),
+                  frame.size == window.frame.size else { continue }
+            window.setFrameOrigin(frame.origin)
             if window === panel { anchor = CGPoint(x:window.frame.midX,y:window.frame.maxY) }
             moved = true
         }
-        return moved
+        layoutCards()
+        return moved || oldFrames != cards.filter { visible($0) }.map { $0.panel.frame }
     }
+
     func controlInput(_ event: ObservedInput) -> Bool {
         if let x = event.x, let y = event.y {
             let point = Displays.toAppKit(.init(x:x,y:y))
             return (reviewPanel.isVisible && reviewPanel.frame.contains(point)) || (panel.isVisible && panel.frame.contains(point)) || (ball.isVisible && ball.frame.contains(point))
-                || (note.isVisible && note.frame.contains(point))
+                || cards.contains { $0.panel.isVisible && $0.panel.frame.contains(point) }
         }
-        return panel.isKeyWindow
+        return panel.hasKeys
+    }
+    // Whether a pointer event lands on a pinned note and on none of the controls.
+    func noteInput(_ event: ObservedInput) -> Bool {
+        guard let x = event.x, let y = event.y else { return false }
+        let point = Displays.toAppKit(.init(x:x,y:y))
+        return cards.contains { $0.panel.isVisible && $0.panel.frame.contains(point) } && !controls.contains { $0.contains(point) }
     }
     // Whether a pointer event lands on the text field.
     func fieldInput(_ event: ObservedInput) -> Bool {
@@ -673,11 +792,32 @@ private final class Orb: NSView {
     }
     // Put back words that could not be delivered, unless the user has typed since.
     func restoreDraft(_ text: String) {
-        if input.stringValue.isEmpty { input.stringValue = text }
+        if !text.isEmpty, input.stringValue.isEmpty { setDraft(text) }
+    }
+    private func setDraft(_ text: String) {
+        input.stringValue = text
+        input.currentEditor()?.selectedRange = NSRange(location:(text as NSString).length,length:0)
+    }
+    // Words written on a Yes/No card that are no answer to it. A started "yes" or "no" counts as one
+    // unless the user is still typing.
+    private var newWords: String {
+        let word = draft.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        return !word.isEmpty && (writing() || !["yes","no"].contains { $0.hasPrefix(word) }) ? draft : ""
     }
     var draft: String { input.stringValue }
+    var unsentRequest: String {
+        guard let parkedDraft else { return draft }
+        let new = newWords
+        let gap = parkedDraft.isEmpty || new.isEmpty || parkedDraft.last!.isWhitespace || new.first!.isWhitespace
+        return parkedDraft + (gap ? "" : " ") + new
+    }
     @objc private func halt() { cancel("Stopped") }
-    @objc private func accept() { releaseFocus(); answer(true) }
+    @objc private func accept() {
+        // A press that began on an earlier card is no answer to this one.
+        if let pressedCard, pressedCard != card() { return }
+        releaseFocus()
+        answer(true)
+    }
     @objc private func decline() { releaseFocus(); answer(false) }
     @objc private func entered() {
         if let requestSetup {
@@ -693,7 +833,8 @@ private final class Orb: NSView {
         send(text)
     }
     #if DEBUG
-    var views: [NSView] { [orb,panel.contentView!,note.contentView!] }
+    var renderOffscreen = false
+    var views: [NSView] { [orb,panel.contentView!] + cards.compactMap { $0.panel.contentView } }
     func placeOrb(at point: CGPoint, remember: Bool = false) { ball.setFrameOrigin(point); position(); if remember { rememberPosition() } }
     func choose(_ approve: Bool) { (approve ? yes : no)?.performClick(nil) }
     // Submits the way Return in the field does.

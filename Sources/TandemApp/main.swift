@@ -1,11 +1,17 @@
 import AppKit
+import AVFoundation
+#if DEBUG
+import TandemCapture
+import TandemInput
+import TandemLive
+#endif
 import TandemSession
 
 @MainActor final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let controller = Controller()
     private var shortcut: HotKey { controller.shortcut }
     private let defaults = UserDefaults.standard
-    private var item: NSStatusItem!
+    private(set) var item: NSStatusItem!
     private var conflict = false
     lazy var welcome = Welcome(credentials:controller.credentials)
     private var terminationSources = [DispatchSourceSignal]()
@@ -24,6 +30,28 @@ import TandemSession
         if controller.busy { controller.stop(control:.quit) }
     }
 
+    #if DEBUG
+    // The operator's covers sit at level 22 and would hide the window where the key is typed.
+    // Settings and microphone questions would end the run.
+    // No preference is written, so the owner's saved settings stay as they are.
+    func confine(_ rehearsal: Rehearsal) {
+        controller.rehearsal = rehearsal
+        controller.bubble.savesPosition = false
+        // The key is typed for this run. The saved one is neither read nor replaced. Set before `welcome` exists.
+        controller.credentials = AppCredentials(contains:{ false },read:{ nil },write:{ _ in throw Failure("Not saved in a rehearsal.") })
+        rehearsal.sessionOpen = { [weak self] in self?.controller.hasSession == true }
+        rehearsal.stopSession = { [weak self] in
+            self?.stopForTermination()
+            self?.controller.credentials.forget()
+        }
+        welcome.window.level = Rehearsal.level
+        welcome.saveButton.isHidden = true
+        welcome.openSettings = { _ in }
+        welcome.requestMic = { $0() }
+        welcome.micStatus = { rehearsal.voice ? .authorized : .denied }     // Checked before the run was accepted.
+    }
+    #endif
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller.loadMemory()
         handleTerminationSignals(register: { number, handler in
@@ -33,7 +61,12 @@ import TandemSession
             source.setEventHandler { MainActor.assumeIsolated { handler() } }
             terminationSources.append(source)
             source.resume()
-        },exit: { NSApp.terminate(nil) })
+        },exit: { [weak self] in
+            #if DEBUG
+            if let rehearsal = self?.controller.rehearsal { rehearsal.end(.aborted,"signal"); return }
+            #endif
+            NSApp.terminate(nil)
+        })
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(installerQuit(_:)),
             name:Notification.Name("dev.tandem.app.installerQuit"),object:String(getpid()),
             suspensionBehavior:.deliverImmediately)
@@ -47,10 +80,13 @@ import TandemSession
         controller.needsSetup = { [weak self] in self?.setup() }
         controller.bubble.show(expanded:false)
         #if DEBUG
-        if let test = AppTest(arguments:CommandLine.arguments) {
+        if controller.rehearsal == nil, let test = AppTest(arguments:CommandLine.arguments) {
             Task { await test.perform(self) }
             return
         }
+        #endif
+        #if DEBUG
+        controller.rehearsal?.start()
         #endif
         if welcome.needsSetupAtLaunch(welcomed:defaults.bool(forKey:"welcomed")) { setup() }
     }
@@ -81,7 +117,7 @@ import TandemSession
         controller.credentials.forget()
     }
 
-    private func menu() {
+    func menu() {
         let m = NSMenu()
         @discardableResult func add(_ title: String, _ selector: Selector, to target: NSMenu? = nil,
                                     tag: Int = 0, checked: Bool = false) -> NSMenuItem {
@@ -91,6 +127,16 @@ import TandemSession
             row.state = checked ? .on : .off
             return row
         }
+        #if DEBUG
+        if let confinement = controller.rehearsal?.confinement {
+            m.addItem(withTitle:"Rehearsal: only " + confinement.title,action:nil,keyEquivalent:"")
+            m.addItem(.separator())
+            item.button?.title = " Rehearsal"
+            item.button?.toolTip = "Tandem rehearsal: only " + confinement.title
+            item.length = NSStatusItem.variableLength
+            item.button?.imagePosition = .imageLeading
+        }
+        #endif
         let current = defaults.integer(forKey:"shortcut")
         add("Start or show Tandem",#selector(start))
         add("Stop",#selector(stop))
@@ -116,6 +162,13 @@ import TandemSession
         m.addItem(.separator())
         add("Show Session Logs",#selector(logs))
         add("Quit Tandem",#selector(quit)).keyEquivalent = "q"
+        #if DEBUG
+        // The other rows change the owner's settings or memory, or open another app.
+        if controller.rehearsal != nil {
+            let kept = [#selector(start),#selector(stop),#selector(setup),#selector(quit)]
+            for row in m.items where row.submenu != nil || row.action.map({ !kept.contains($0) }) == true { m.removeItem(row) }
+        }
+        #endif
         m.delegate = self
         item.menu = m
         // A crowded menu bar can hide status items behind the camera notch.
@@ -142,11 +195,20 @@ import TandemSession
         defaults.set(sender.title.lowercased(),forKey:"effort")
         menu()
     }
-    @objc private func setup() {
+    @objc func setup() {
         if controller.busy { controller.stop(control:.settings) }
         controller.bubble.show(expanded:false)
         welcome.onDone = { [weak self] in self?.defaults.set(true,forKey:"welcomed") }
+        #if DEBUG
+        if controller.rehearsal != nil { welcome.onDone = {} }
+        #endif
         welcome.show()
+        #if DEBUG
+        if controller.rehearsal != nil, let area = controller.bubble.home.screen?.visibleFrame {
+            let size = welcome.window.frame.size
+            welcome.window.setFrameOrigin(.init(x:area.midX - size.width / 2,y:area.midY - size.height / 2))
+        }
+        #endif
     }
     // A change applies to the next session. The running one keeps its tools.
     private func tell(_ title: String, _ text: String) {
@@ -197,7 +259,39 @@ import TandemSession
 }
 
 let application = NSApplication.shared
+AppWindow.onScreen = true
+#if DEBUG
+// The capture check: no controller, key, network, microphone or menu exists in this launch. Never returns.
+// The hosted check starts the app with "--m3 preflight", which AppTest answers.
+if !(CommandLine.arguments.count == 4 && Array(CommandLine.arguments[1...2]) == ["--m3","preflight"]),
+   CommandLine.arguments.dropFirst().contains(where:{ $0.lowercased().contains("preflight") }) {
+    CaptureProbe.preflightAndExit { data in
+        let list = try Confinement.read(data,machine:Desktop())
+        return { let capture = Capture(); capture.confinement = list; return capture }
+    }
+}
+// Decided before App, its controller or any setting exists. A slip in the argument never runs open.
+private var rehearsal: Rehearsal?
+do {
+    if let list = try Confinement.requested(CommandLine.arguments) {
+        rehearsal = try Rehearsal(list:list,machine:Desktop(),permitted:{
+            Permission.screen.allowed && InputAccess.current == .ready      // Reads only. Asks for nothing.
+        },microphone:{
+            Permission.mic.allowed && AVCaptureDevice.default(for:.audio) != nil
+        },passed:{ data in
+            try CaptureProbe.requirePass(for:data,at:list)
+            return CaptureProbe.LiveDesktop(try .read(data)).rehearsalLoss
+        })
+    }
+} catch {
+    FileHandle.standardError.write(Data((String(describing:error) + "\n").utf8))
+    exit(Rehearsal.Stage.refused.code)
+}
+#endif
 let delegate = App()
+#if DEBUG
+if let rehearsal { delegate.confine(rehearsal) }
+#endif
 application.delegate = delegate
 application.setActivationPolicy(.accessory)
 application.run()

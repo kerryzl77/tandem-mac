@@ -10,6 +10,8 @@ import Testing
 // Exercise the session and its actual result ledger. The transport accepts messages
 // into a local queue, with no server, capture device or desktop writer.
 @MainActor private final class HistoryPeer: Brain, SessionLog, EventPoster {
+    // Historical packet replay.
+    var legacyActions = true
     let (events, stream) = AsyncStream<Data>.makeStream()
     var sent = [Object]()
     var frame = ""
@@ -154,10 +156,11 @@ func historyRotationContinuesAnActiveTaskOnce(route: String) async throws {
     #expect(first.items.last?["call_id"] as? String == "original")
     #expect(second.frame != first.frame && !second.frame.isEmpty)
     #expect(second.items.allSatisfy { $0["type"] as? String != "function_call_output" })
-    // Even if the new peer asks to repeat the previous edit, it must inspect the result first.
+    // The app repeats nothing by itself. The model has the whole record, and what it asks for runs.
+    #expect(String(describing:second.items).contains("ORCHID"))
     try second.typeOnce("duplicate")
-    try await run.until("duplicate held") { run.held == 1 && second.responses == 2 }
-    #expect(run.effects == 1 && run.peers.count == 2)
+    try await run.until("model's own input") { run.effects == 2 && second.responses == 2 }
+    #expect(run.held == 0 && run.peers.count == 2)
 }
 
 @Test func historyRotationCountsTextInUTF8AndExcludesImages() {
@@ -211,4 +214,51 @@ func historyRotationContinuesAnActiveTaskOnce(route: String) async throws {
         _ = replacement.terminateDevice()
     }
     #expect(Request.mic.makeDevice() == nil)
+}
+
+@MainActor @Test(arguments:[false,true]) func rotationCannotResetRepeatedInputLimit(repeated:Bool) async throws {
+    let run = HistoryRun()
+    defer { run.stop() }
+    try await run.start()
+    try await run.loop.submit("Continue advancing while matches remain.")
+    if repeated { try run.fill(to:105) }
+    // Actual response history crosses the urgent threshold. Simulate a
+    // changing background and alternate the two ways to use one dead control.
+    for index in 0..<145 {
+        let peer = run.peers.last!
+        let before = peer.responses
+        let id = "step-\(index)"
+        let command = !repeated
+            ? #"{"do":"scroll","x":32,"y":48,"dy":\#(index.isMultiple(of:2) ? 60 : -60)}"#
+            : index.isMultiple(of:2)
+            ? #"{"do":"click","x":32,"y":48}"#
+            : #"{"do":"key","chord":"return"}"#
+        let args = #"{"frame_id":"\#(peer.frame)","commands":[\#(command)]}"#
+        try peer.emit(["type":"response.created","response":["id":id]])
+        try peer.emit(["type":"response.output_item.done","response_id":id,
+                       "item":["type":"function_call","name":"act","call_id":id,"arguments":args]])
+        try peer.emit(["type":"response.completed","response":["id":id]])
+        try await run.until("next action or request stop") {
+            if !run.answers.isEmpty { return true }
+            if run.loop.reconnecting { return false }
+            if run.peers.last !== peer { return run.peers.last?.responses == 1 }
+            return peer.responses > before
+        }
+        if !run.answers.isEmpty { break }
+    }
+    #expect(run.peers.count > 1)
+    // Nothing is held on the replacement peer. A renewal changes nothing about the count, and call 145 runs.
+    #expect(run.held == 0 && run.effects == 145,"held \(run.held) ran \(run.effects)")
+    #expect(run.answers.isEmpty)
+    try await run.until("connected") { !run.loop.reconnecting }
+    let current = run.peers.last!
+    try #require(run.loop.stopTask(control:.button))
+    #expect(run.answers == ["Stopped"])
+    try current.emit(["type":"response.created","response":["id":"cut"]])
+    try current.emit(["type":"response.completed","response":["id":"cut"]])
+    let count = current.responses
+    try await run.loop.submit("Check the count.")
+    try await run.until("fresh create") { current.responses > count }
+    try run.peers.last!.answer("next")
+    try await run.until("fresh request") { run.answers.last == "Verified" }
 }

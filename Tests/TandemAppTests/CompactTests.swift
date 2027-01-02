@@ -47,12 +47,11 @@ import Testing
 @Test @MainActor func cancellableSendUsesOneDecision() async throws {
     let clock = ManualClock()
     let decision = Decision(clock:clock)
+    // Before December 31 "hidden" (a tick that reports no visible card) and "stalled" (a tick 500 ms late) answered no.
+    // Both now end like "complete": five seconds after the card opened.
     for mode in ["cancel","hidden","early","stalled","complete"] {
         var ticks = [Int]()
-        let task = Task { await decision.ask(timeout:.seconds(3)) { seconds in
-            ticks.append(seconds)
-            return mode != "hidden"
-        }}
+        let task = Task { await decision.ask(timeout:.seconds(3)) { ticks.append($0); return mode != "hidden" } }
         func ready() async throws {
             for _ in 0..<5000 {
                 if !decision.pending && !ticks.isEmpty || clock.waiting(in:.seconds(1)) { return }
@@ -68,14 +67,13 @@ import Testing
         default:
             for _ in 0..<Decision.seconds {
                 clock.advance(.seconds(1))
-                if mode == "hidden" { break }
                 try await ready()
             }
         }
         let yes = await task.value
-        #expect(yes == (mode == "early" || mode == "complete"))
-        if mode == "complete" { #expect(ticks == [4,3,2,1,0]) }
-        #expect((decision.source == .countdown) == (mode == "complete"))
+        #expect(yes == (mode != "cancel"))
+        if ["hidden","stalled","complete"].contains(mode) { #expect(ticks == [4,3,2,1,0]) }
+        #expect((decision.source == .countdown) == ["hidden","stalled","complete"].contains(mode))
         #expect((decision.source == .tab) == (mode == "early"))
         #expect(!decision.pending)
         clock.advance(.seconds(60))
@@ -86,12 +84,12 @@ import Testing
 @Test @MainActor func interactiveReviewKeepsSameDecisionWhenCountdownPauses() async throws {
     let clock = ManualClock()
     let decision = Decision(clock:clock)
-    var fallback = 0
-    let task = Task { await decision.ask(countdown:{_ in false},fallback:{ fallback += 1 }) }
+    var ticks = 0
+    let task = Task { await decision.ask { _ in ticks += 1; return true } }
     for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
-    clock.advance(.seconds(1))
-    for _ in 0..<5000 where fallback == 0 { await Task.yield() }
-    #expect(decision.pending && fallback == 1)
+    clock.advance(.milliseconds(3900))      // Late, and before the deadline. The same card is still open.
+    for _ in 0..<5000 where ticks < 3 { await Task.yield() }
+    #expect(decision.pending && ticks == 3)
     decision.respond("yes")
     #expect(await task.value)
     #expect(decision.source == .typed)
@@ -185,33 +183,30 @@ import Testing
     let bubble = Bubble()
     bubble.restoreDraft("Did the last")
     bubble.render(.waiting,nil,confirming:false,active:true,microphoneMuted:true)
-    #expect(bubble.canShowCountdown)
+    #expect(!bubble.editing)
     bubble.render(.acting,"Sending…",active:true,microphoneMuted:true)
     #expect(bubble.draft == "Did the last")
 }
 
+// The five seconds start with the card. What macOS reports about its visibility decides nothing.
+// Before December 31 "hidden" answered no and "visible" waited for the first visible frame.
 @Test @MainActor func countdownWaitsForTheFirstVisibleFrameAndKeepsCancellationLive() async throws {
     for mode in ["visible","hidden","cancel"] {
         let clock = ManualClock(), decision = Decision(clock:clock)
-        var visible = false
         var ticks = [Int]()
-        let task = Task {
-            await decision.ask(countdown:{ ticks.append($0); return true },visible:{ visible })
-        }
-        for _ in 0..<5000 where !clock.waiting(in:.milliseconds(16)) { await Task.yield() }
-        try #require(clock.waiting(in:.milliseconds(16)))
+        let task = Task { await decision.ask(countdown:{ ticks.append($0); return mode != "hidden" }) }
+        for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
+        try #require(clock.waiting(in:.seconds(1)) && ticks.isEmpty)
         if mode == "cancel" { decision.resolve(false,source:.escape) }
-        visible = mode != "hidden"
-        clock.advance(mode == "hidden" ? .milliseconds(300) : .milliseconds(16))
-        if mode == "visible" {
+        else {
             for _ in 0..<5 {
                 for _ in 0..<5000 where !clock.waiting(in:.seconds(1)) { await Task.yield() }
                 try #require(clock.waiting(in:.seconds(1)))
                 clock.advance(.seconds(1))
             }
         }
-        #expect(await task.value == (mode == "visible"))
-        #expect(ticks == (mode == "visible" ? [4,3,2,1,0] : []))
+        #expect(await task.value == (mode != "cancel"))
+        #expect(ticks == (mode == "cancel" ? [] : [4,3,2,1,0]))
         #expect(!decision.pending)
     }
 }
@@ -229,7 +224,7 @@ import Testing
     let data = try Data(contentsOf:root.appendingPathComponent("Tests/Fixtures/send-vectors.json"))
     let cases = try JSONDecoder().decode([Vector].self,from:data)
     var checked = 0
-    for vector in cases where vector.policy != "waiver" {
+    for vector in cases {
         let clock = ManualClock(), decision = Decision(clock:clock)
         let timed = vector.policy == "routine"
         let review = Task {
@@ -251,10 +246,11 @@ import Testing
             case "tick":
                 clock.advance(.seconds(1))
                 if timed { try await settled(.seconds(1)) }
+            case "typed_yes": decision.respond("yes")
             case "tab" where timed: decision.resolve(true,source:.tab)
             case "tab": break  // A manual card consumes Tab as a hint.
             case "yes": decision.resolve(true,source:.button)
-            case "cancel": decision.resolve(false,source:.voice)
+            case "cancel": decision.resolve(false,source:.escape)
             case "expire":
                 clock.advance(.seconds(15))
                 try await settled(.seconds(1))
@@ -267,5 +263,5 @@ import Testing
         #expect(allowed == vector.allowed, "\(vector.events)")
         checked += 1
     }
-    #expect(checked >= 16)
+    #expect(checked == cases.count && checked >= 22)
 }

@@ -48,6 +48,16 @@ final class CGEventPoster: EventPoster {
     let target: pid_t?
     private var downStrokes: [String: KeyStroke] = [:]
 
+    #if DEBUG
+    var confinement: Confinement?
+    // An offline test receives the finished event here and nothing reaches the system.
+    private var sink: ((CGEvent) -> Void)?
+    convenience init(sink: @escaping (CGEvent) -> Void) {
+        self.init(target:nil)
+        self.sink = sink
+    }
+    #endif
+
     init(target: pid_t?) {
         self.target = target
         source = CGEventSource(stateID: .privateState)
@@ -96,6 +106,23 @@ final class CGEventPoster: EventPoster {
         guard let event else { throw PostError.createFailed(e.kind.rawValue) }
         event.setIntegerValueField(.eventSourceUserData, value: InputTag.value)
         event.flags = CGEventFlags(rawValue: flags)
+        #if DEBUG
+        // The last step before the system call.
+        if let confinement {
+            do {
+                if try confinement.admit(e,flags:flags) == .bare {
+                    event.flags = []
+                    // A key event carries its layout's letter even without text. An empty string leaves
+                    // that in place. A single null replaces it.
+                    if e.kind == .keyUp, let key = e.key, !Keys.isModifier(key) { event.keyboardSetUnicodeString(stringLength:1,unicodeString:[0]) }
+                }
+            } catch {
+                if e.kind == .keyDown, let key = e.key { downStrokes[key] = nil }
+                throw error
+            }
+        }
+        if let sink { sink(event); return }
+        #endif
         // Pin test clicks and keystrokes to the fixture process. The window
         // server routes movement and scroll at their checked screen point.
         if let target, e.kind != .mouseMove && e.kind != .scroll {

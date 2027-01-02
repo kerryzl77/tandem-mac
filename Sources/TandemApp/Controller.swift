@@ -6,8 +6,16 @@ import TandemLive
 import TandemSession
 import TandemMemory
 
+@MainActor protocol CountdownPanel: AnyObject {
+    func beginCountdown(_ label: String, seconds: Int, at point: CGPoint?)
+    @discardableResult func countdown(_ seconds: Int) -> Bool   // The answer is not read. A card never cancels itself.
+    func endCountdown()
+}
+
+extension Bubble: CountdownPanel {}
+
 @MainActor final class Controller: NSObject {
-    let credentials = AppCredentials()
+    var credentials = AppCredentials()
     let bubble = Bubble()
     let shortcut = HotKey()
     private let clock: any SessionClock
@@ -16,6 +24,8 @@ import TandemMemory
         .appendingPathComponent("Logs/Tandem",isDirectory:true)
     private var state = SessionState()
     private var loop: Loop?
+    var hasSession: Bool { loop != nil }
+    private weak var reviewExecutor: TandemInput.Executor?
     private var ready = false
     private var queuedWindow: AXUIElement?
     private var queued: String?   // Typed words no connection has taken yet.
@@ -29,7 +39,11 @@ import TandemMemory
     private var idle: Task<Void,Never>?
     private var voice = true
     private var physical = PhysicalInput()
-    private var clickedApproval = false
+    // The pointer may move and a key may come up while a card is open. The same input stays harmless
+    // until the approved press has run.
+    private var approvedByCard = false, clickedApproval = false
+    private var reviewing = false       // From the open card until its answer is known here.
+    private var cardPress = false       // The mouse went down on Tandem's controls while a card was open.
     private(set) var pauseDeadline: ContinuousClock.Instant?
     var menuOpen = false
     private var recovery: Task<Void,Never>?
@@ -37,7 +51,16 @@ import TandemMemory
     var reviewRequest: ((Loop) -> Request)?
     var constrainReview: ((Loop) -> Void)?
     var denyForMeasurement = false
-    var renderOffscreen = false
+    var rehearsal: Rehearsal?
+    // Before the session can capture or post. A list that no longer matches ends the start here.
+    func confineRehearsal(_ session: Loop) throws {
+        guard let rehearsal else { return }
+        try rehearsal.confinement.verify()
+        session.confine(rehearsal.confinement)
+        session.meter = rehearsal.meter
+    }
+    var offscreenCountdown: (any CountdownPanel)?
+    var renderOffscreen = false { didSet { bubble.renderOffscreen = renderOffscreen } }
     #endif
     var needsSetup: () -> Void = {}
     // Time limits the app applies by itself. None by default: a session stays
@@ -59,13 +82,17 @@ import TandemMemory
     var taskTitle: String? {
         guard let loop, let goal = loop.title else { return nil }
         let more = loop.openTasks - 1
-        let title = Bubble.taskTitle(loop.watchCondition.map { "Watching · " + $0 } ?? goal)
-        return more > 0 ? "\(title) · +\(more) more" : title
+        return Bubble.taskTitle(loop.watchCondition.map { "Watching · " + $0 } ?? goal,more:more)
     }
     // Set by the Stop button. A session started by typing then has no microphone.
     // Starting from the bubble, the menu or the shortcut brings voice back.
     private(set) var typedOnly = false
-    var nextSessionUsesMicrophone: Bool { (UserDefaults.standard.object(forKey:"voice") as? Bool ?? true) && !typedOnly }
+    var nextSessionUsesMicrophone: Bool {
+        #if DEBUG
+        if let rehearsal { return rehearsal.voice && !typedOnly }      // The list decides, whatever is saved.
+        #endif
+        return (UserDefaults.standard.object(forKey:"voice") as? Bool ?? true) && !typedOnly
+    }
     // A Mac mini has no built-in microphone, and the permission can be on without one.
     var microphoneAllowed: () -> Bool = { Permission.mic.allowed }
     var hasMicrophone: () -> Bool = { AVCaptureDevice.default(for:.audio) != nil }
@@ -85,11 +112,18 @@ import TandemMemory
     // The saved-memory folder. TANDEM_MEMORY_DIR points a fixture run at a throwaway folder.
     static var memoryFolder: URL {
         if let path = ProcessInfo.processInfo.environment["TANDEM_MEMORY_DIR"], !path.isEmpty { return URL(fileURLWithPath:path) }
-        return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Tandem/Memory")
+        return ownerMemory
+    }
+    static var ownerMemory: URL {
+        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Tandem/Memory")
     }
     // Nil until the running app loads it at launch. A Controller built in a test never opens the real file.
     private(set) var memory: MemoryStore?
     func loadMemory(folder: URL = Controller.memoryFolder, enabled: Bool = Controller.memoryOn()) {
+        #if DEBUG
+        // Whoever asks, a rehearsal opens only the empty folder beside its list.
+        let (folder,enabled) = rehearsal.map { ($0.memory,true) } ?? (folder,enabled)
+        #endif
         memory = try? MemoryStore(directory:folder,enabled:enabled)
         memory?.closeAbandoned()
     }
@@ -119,11 +153,15 @@ import TandemMemory
     }
 
     var quiet: QuietTiming
-    init(clock: any SessionClock = SystemSessionClock(), quiet: QuietTiming = .saved()) {
+    // `workspace` tells when the Mac goes to sleep and when it is awake again.
+    init(clock: any SessionClock = SystemSessionClock(), quiet: QuietTiming = .saved(),
+         workspace: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         self.quiet = quiet
         self.clock = clock
         decision = Decision(clock:clock)
         super.init()
+        workspace.addObserver(self,selector:#selector(systemWillSleep),name:NSWorkspace.willSleepNotification,object:nil)
+        workspace.addObserver(self,selector:#selector(systemDidWake),name:NSWorkspace.didWakeNotification,object:nil)
         shortcut.stop = { [weak self] in
             guard let self, busy else { return }
             stop(PanelKeys.periodStop,control:.globalShortcut)
@@ -133,7 +171,8 @@ import TandemMemory
             if state.active || state.paused {
                 // Stop ends the work and the voice session together. The composer
                 // stays open and idle, and the next typed request starts without the microphone.
-                if reason != PanelKeys.periodStop { typedOnly = true }
+                // On an open card it declines that card and changes nothing else.
+                if reason != PanelKeys.periodStop, !decision.pending { typedOnly = true }
                 stop(reason,control:reason == PanelKeys.periodStop ? .panelShortcut : .button)
             } else { bubble.show(expanded:false) }
         }
@@ -149,6 +188,13 @@ import TandemMemory
             decision.resolve(yes,source:.button)
             clickedApproval = yes && decision.source == .button
         }
+        bubble.card = { [weak self] in self?.decision.generation ?? 0 }
+        bubble.typed = { [weak self] in
+            guard let self else { return }
+            lettersUntil = clock.now + physical.quiet.keys
+            _ = correcting()
+        }
+        bubble.writing = { [weak self] in self?.writing == true }
         bubble.start = { [weak self] in self?.open(control:.bubble) }
         // The idle mic button always brings voice back.
         bubble.startVoice = { [weak self] in
@@ -160,6 +206,7 @@ import TandemMemory
         bubble.close = { [weak self] in
             guard let self, state.active || state.paused else { return }
             typedOnly = true
+            decision.resolve(false)
             stop("Stopped",control:.button)
         }
         bubble.accepts = { [weak self] in
@@ -185,7 +232,7 @@ import TandemMemory
             var words = waiting.map(\.text)
             if event == .fail, let queued { words.append(queued) }
             if event == .fail || !words.isEmpty && loop?.stopControl == nil {
-                let draft = state.active && state.phase == .waiting ? "" : bubble.draft
+                let draft = bubble.unsentRequest
                 let earlier = words.joined(separator:"\n")
                 unsent = draft.isEmpty ? earlier : draft
                 displaced = draft.isEmpty || words.isEmpty ? nil : earlier
@@ -193,7 +240,7 @@ import TandemMemory
             waiting = []
             queued = nil
         }
-        if event == .stop || event == .fail { bubble.hideNote() }
+        if event == .stop || event == .fail { bubble.scratchpad(.clear) }
         if event == .request || event == .confirm || event == .open || event == .note && text != nil {
             bubble.rememberAnswer(nil)
         }
@@ -201,15 +248,13 @@ import TandemMemory
         if !state.paused { pauseDeadline = nil }
         let message: String?, lost = displaced.map { "\nNot started: " + $0 } ?? ""
         switch event {
-        case .ready where text == "Stopped by request":
-            message = "Stopped by request. The session is open for your next request."
         case .action: message = Bubble.taskTitle(text)
         case .fail: message = SessionNotice.failure(failure ?? Failure("Unknown")) + lost
         case .stop: message = SessionNotice.stop(text ?? "") + lost
         default: message = text
         }
         bubble.render(state.phase,message,confirming:state.active && state.phase == .waiting && loop?.timedReview != true,active:busy,paused:state.paused,
-                      microphoneMuted:voice && busy ? loop?.microphoneMuted : nil,title:busy ? taskTitle : nil)
+                      microphoneMuted:voice && busy ? loop?.microphoneMuted : nil,title:busy ? taskTitle : nil,goal:loop?.title)
         bubble.restoreDraft(unsent)
         #if DEBUG
         if renderOffscreen { return }
@@ -218,6 +263,9 @@ import TandemMemory
         bubble.show()
     }
     func open(_ initial: String? = nil, control: Loop.StartControl) {
+        #if DEBUG
+        if rehearsal?.over == true { return }
+        #endif
         if state.paused {
             guard loop?.resume(control:control) == true else { return }
             recovery?.cancel()
@@ -294,6 +342,7 @@ import TandemMemory
         session.settings.observeChange = UserDefaults.standard.bool(forKey:"observeChange")
         var request: Request = enabled ? .mic : .text("")
         #if DEBUG
+        try confineRehearsal(session)
         constrainReview?(session)
         if let reviewRequest {
             guard enabled else { throw Failure("Enable Voice for recorded playback") }
@@ -327,6 +376,10 @@ import TandemMemory
                 update(.fail,nil,failure:error)
             }
         }
+        #if DEBUG
+        // One session per rehearsal. Words waiting for a next one stay unsent.
+        if let rehearsal { pendingStart = nil; rehearsal.end(.ended,"session-over") }
+        #endif
         if loop === own { detach() }
     }
 
@@ -370,7 +423,7 @@ import TandemMemory
         guard state.active else { return }
         idle?.cancel()
         loop?.standby(false)
-        bubble.releaseFocus()
+        if !writing { bubble.releaseFocus() }
         update(.request,"Working on your request…")
     }
     private(set) var afterReview: String?   // Words typed at an open review that were not Yes or No.
@@ -431,16 +484,27 @@ import TandemMemory
             }
         }
     }
+    // Sleep between the open card of a send and its press ends that attempt. The model hears it once the Mac is
+    // awake, with the screen as it is then.
+    @objc private func systemWillSleep() { decision.systemWillSleep() }
+    @objc private func systemDidWake() {
+        loop?.macIsAwake()      // Before the card or the result it holds is released.
+        decision.systemDidWake()
+        reviewExecutor?.macIsAwake()
+    }
     // A callback from an ended session must not reach the next one, so each checks that its
     // session is still the one attached.
     func attach(_ session: Loop, executor: TandemInput.Executor, voice: Bool) {
         loop = session
+        reviewExecutor = executor
         self.voice = voice
         afterReview = nil
         keys = PanelKeys()
         physical = PhysicalInput(now:clock.now)
         physical.quiet = quiet
+        approvedByCard = false
         clickedApproval = false
+        cardPress = false
         update(.open,"Connecting…")
         executor.panelInput = { [weak self, weak session] input in
             guard let self, let session, self.loop === session else { return false }
@@ -448,9 +512,11 @@ import TandemMemory
             if !handled { session.recordTakeover(input.kind) }
             return handled
         }
-        session.clearPointer = { [weak self, weak session] point in
+        executor.sleptSinceCard = { [weak self] in self?.decision.overslept == true }
+        executor.dozing = { [weak self] in self?.decision.dozing == true }
+        session.clearPointers = { [weak self, weak session] points in
             guard let self, let session, loop === session else { return false }
-            return bubble.clear(point)
+            return bubble.clear(points)
         }
         let boundary = session.beforeEvent
         session.beforeEvent = { [weak self] event in
@@ -460,14 +526,24 @@ import TandemMemory
             }
             try boundary?(event)
         }
+        // The keys belong to the app in front. The words in Tandem's field stay there.
+        let act = session.beforeAct
+        session.beforeAct = { [weak self] next in
+            if let self, bubble.editing { bubble.releaseFocus() }
+            try act?(next)
+        }
         session.tasksEnabled = true
-        session.editingRequest = { [weak self] in self?.bubble.editing == true }
-        session.showText = { [weak self, weak session] text in
-            guard let self, let session, loop === session, state.active else { return false }
-            return bubble.showNote(text)
+        // Someone is typing, or has unfinished words there. An empty field with the focus holds nothing back.
+        session.editingRequest = { [weak self] in
+            guard let self, bubble.editing else { return false }
+            return clock.now < physical.typingUntil || !bubble.draft.isEmpty
+        }
+        session.scratchpad = { [weak self, weak session] operation in
+            guard let self, let session, loop === session, state.active else { return nil }
+            return bubble.scratchpad(operation)
         }
         session.onTitle = { [weak self, weak session] _ in
-            guard let self, let session, loop === session, busy else { return }
+            guard let self, let session, loop === session, busy, !decision.pending else { return }
             update(.note,nil)
         }
         session.onGap = { [weak self, weak session] gone in
@@ -497,13 +573,13 @@ import TandemMemory
             update(.resume,nil)
         }
         session.onSpeechStandby = { [weak self, weak session] in
-            guard let self, let session, loop === session, state.active else { return }
-            if decision.pending, session.timedReview { decision.resolve(false,source:.voice) }
+            guard let self, let session, loop === session, state.active, !decision.pending else { return }
             update(.ready,"Listening…")
             armIdle()
         }
         session.onSpeech = { [weak self, weak session] in
-            guard let self, let session, loop === session else { return }
+            // Words go to the model. Only its stop, or the user's hands, end an open card.
+            guard let self, let session, loop === session, !decision.pending else { return }
             thinking()
             // A transcript may have no delegated response. Keep normal idle limits.
             armIdle()
@@ -517,6 +593,8 @@ import TandemMemory
                 idle?.cancel()
                 if loop?.onStandby == true { thinking() }
             } else if state.phase == .thinking || state.phase == .listening { armIdle() }
+            // The turn ended after an action, without words. Nothing is running, so the panel stops showing the action.
+            else if state.phase == .acting, !decision.pending, session.betweenCalls { listen() }
         }
         session.onRecovery = { [weak self, weak session] status in
             guard let self, let session, loop === session, state.active, !state.paused, !decision.pending else { return }
@@ -526,34 +604,41 @@ import TandemMemory
             guard let self, let session, loop === session, state.active else { return }
             idle?.cancel()
             loop?.standby(false)
-            // A background look or an incoming action must never steal
-            // a partially typed question or redirect its Return to the desktop.
-            if bubble.editing {
+            // Typing into Tandem is taking over. A field that only has the focus is not.
+            if bubble.editing, clock.now < physical.typingUntil {
                 session.yieldToEditor()
                 return
             }
             update(.action,session.actionPhrase.isEmpty ? taskTitle : session.actionPhrase)
+        }
+        // The line goes back to the task until the next action.
+        session.onActEnd = { [weak self, weak session] in
+            guard let self, let session, loop === session, state.active, state.phase == .acting, !decision.pending else { return }
+            update(.note,nil)
         }
         session.onVoiceReply = { [weak self, weak session] answer in
             guard let self, let session, loop === session, state.active, state.phase == .thinking || state.phase == .listening else { return }
             // A silent delegation can complete just as the user starts a follow-up.
             // It has no new message for the panel and cannot erase the last result.
             if !answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-               !session.waitingForWatchResult || answer == "Stopped by request" { bubble.rememberAnswer(answer) }
+               !session.waitingForWatchResult { bubble.rememberAnswer(answer) }
             update(.ready,answer)
             armIdle()
         }
+        // An answer spoken over an open card is kept and shown after it.
         session.onAnswer = { [weak self, weak session] answer in
             guard let self, let session, loop === session, state.active else { return }
             // A silent delegation can complete just as the user starts a follow-up.
             // It has no new message for the panel and cannot erase the last result.
             if !answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-               !session.waitingForWatchResult || answer == "Stopped by request" { bubble.rememberAnswer(answer) }
+               !session.waitingForWatchResult { bubble.rememberAnswer(answer) }
+            guard !decision.pending else { return }
             update(.ready,answer)
             armIdle()
         }
         session.onApprovedBatchEnd = { [weak self, weak session] in
             guard let self, let session, loop === session else { return }
+            approvedByCard = false
             clickedApproval = false
         }
         session.onRequestStop = { [weak self, weak session] in
@@ -562,6 +647,7 @@ import TandemMemory
             recovery?.cancel()
             queued = nil
             waiting = []
+            approvedByCard = false
             clickedApproval = false
             decision.resolve(false)
             keys.endDecision()
@@ -569,20 +655,21 @@ import TandemMemory
         }
         session.onPause = { [weak self, weak session] task in
             guard let self, let session, loop === session, state.active else { return }
-            let mayRecheck = (state.phase == .acting || state.phase == .thinking || loop?.speechPending == true)
-                && !decision.pending && !task.isEmpty
+            // Taking over ends when the hands are still, in every phase. Work goes on with a fresh look. An open
+            // card is work: that attempt is cancelled, before or after this call, and the model decides again.
+            let working = [.acting,.thinking,.waiting].contains(state.phase) || session.speechPending
             // Nothing was running, so nothing is rechecked. Only the watch checks go on after the quiet.
             let watching = !decision.pending && session.onlyWatching
+            approvedByCard = false
             clickedApproval = false
             decision.resolve(false)
             keys.endDecision()
             queued = nil
             let summary = task.isEmpty || watching ? "" : String(task.prefix(86)) + "\n"
             update(.pause,summary + (watching ? "You have control. Watches resume when input is quiet. Stop ends the session." :
-                mayRecheck ? "You have control. Screen sharing continues. Stop ends the session." :
-                "Actions paused. Screen sharing continues. Give a follow-up to continue."))
+                "You have control. Screen sharing continues. Stop ends the session."))
             recovery?.cancel()
-            if mayRecheck || watching { scheduleRecheck(watching:watching) }
+            scheduleRecheck(looks:working && !watching)
             idle?.cancel()
             guard let pauseEnd = limits.pauseEnd else { return }
             let deadline = clock.now.advanced(by:pauseEnd)
@@ -601,7 +688,7 @@ import TandemMemory
             } else { update(.stop,reason) }
         }
     }
-    private func scheduleRecheck(watching: Bool) {
+    private func scheduleRecheck(looks: Bool) {
         recovery = Task { [weak self, weak loop, clock] in
             while !Task.isCancelled {
                 guard let until = self?.physical.quietUntil else { return }
@@ -609,14 +696,14 @@ import TandemMemory
                 guard !Task.isCancelled, let self, let loop, self.loop === loop, state.paused else { return }
                 guard clock.now >= physical.quietUntil else { continue }
                 // While the connection is being rebuilt there is nothing to resume yet. Keep waiting.
-                guard physical.released, !bubble.editing, !menuOpen, !loop.reconnecting else {
+                guard physical.released, !(bubble.editing && !bubble.draft.isEmpty), !menuOpen, !loop.reconnecting else {
                     do { try await clock.sleep(until:clock.now + .milliseconds(100)) } catch { return }
                     continue
                 }
                 guard loop.resume(control:.quiet) else { return }
                 idle?.cancel()
                 update(.resume,nil)
-                if watching { armIdle(); return }
+                if !looks { armIdle(); return }
                 update(.action,"Rechecking · " + loop.currentRequest)
                 do { try await loop.reassess() }
                 catch {
@@ -643,6 +730,7 @@ import TandemMemory
         afterReview = nil
         decision.resolve(false)
         loop = nil
+        reviewExecutor = nil
         queued = nil
         ready = false
         if let text = pendingStart {
@@ -652,6 +740,7 @@ import TandemMemory
     }
     func stop(_ reason: String = "Stopped", control: Loop.StopControl? = nil) {
         afterReview = nil
+        if let control, stopCard(control) { return }
         decision.resolve(false)
         if let openingKey {
             openingKey.cancel()
@@ -661,20 +750,37 @@ import TandemMemory
         if busy, let loop { loop.stop(reason,control:control) }
         else { update(.stop,reason) }
     }
+    // Stop on an open card, timed or Yes/No, declines that card and nothing more. The model keeps its turn.
+    // Without a card Stop ends the session.
+    // One press of the shortcut can arrive by two routes, so the other route's copy is not a second press.
+    private var cardStop: (control: Loop.StopControl, at: ContinuousClock.Instant)?
+    private func stopCard(_ control: Loop.StopControl) -> Bool {
+        let shortcuts: [Loop.StopControl] = [.inputTap,.globalShortcut,.panelShortcut]
+        if !decision.pending, let last = cardStop, last.control != control, clock.now - last.at < .milliseconds(500),
+           shortcuts.contains(last.control), shortcuts.contains(control) { return true }
+        cardStop = nil
+        guard decision.pending, [.button,.menu,.panelShortcut,.globalShortcut,.inputTap].contains(control) else { return false }
+        cardStop = (control,clock.now)
+        decision.resolve(false,source:.button)
+        return true
+    }
     func confirm(_ label: String) async -> Bool {
         #if DEBUG
         if denyForMeasurement { return false }
         #endif
         guard state.active else { return false }
+        var presentation: any CountdownPanel = bubble
+        #if DEBUG
+        if renderOffscreen, let offscreenCountdown { presentation = offscreenCountdown }
+        #endif
+        return await ask(label,panel:presentation)
+    }
+
+    private func ask(_ label: String, panel: any CountdownPanel) async -> Bool {
         let own = loop
-        var listening = false
-        let audio = ReviewAudio()
-        let clock = self.clock
-        func readyToSend() -> Bool { !listening || audio.quiet(at:clock.now) }
-        let sendEarly: () -> Void = { [weak self] in
-            guard let self, decision.pending, readyToSend(), bubble.countdown(0) else { return }
-            decision.resolve(true,source:.tab)
-        }
+        reviewing = true
+        defer { reviewing = false }
+        let sendEarly: () -> Void = { [weak self] in self?.decision.resolve(true,source:.tab) }
         // A bare Tab belongs to the visible review. Reserve it even on a
         // manual card so it cannot change the target or count as takeover.
         func manualTab() {
@@ -683,46 +789,33 @@ import TandemMemory
                 bubble.requireExplicitReview(label)
             }
             bubble.reviewShortcut = remind
-            shortcut.reviewTab(own?.usesDesktop == true ? remind : nil)
+            shortcut.reviewTab(remind)
         }
-        let timed = own?.timedReview == true
-        var unavailable = false
+        let timed = own?.timedReview == true, listening = voice && own?.microphoneMuted == false
         let yes: Bool
         if timed {
             bubble.reviewShortcut = sendEarly
             update(.confirm,nil)
             let seconds = own?.reviewSeconds ?? Decision.seconds
-            bubble.beginCountdown(label,seconds:seconds,at:own?.reviewPoint)
-            defer { bubble.endCountdown() }
-            bubble.showReviewMic(listening:voice && own?.microphoneMuted == false)
-            if shortcut.reviewTab(sendEarly), bubble.canShowCountdown {
-                listening = voice && own?.microphoneMuted == false
-                let monitor = Task { @MainActor [weak self, weak own] in
-                    while listening && !Task.isCancelled {
-                        let started = clock.now
-                        let level = await own?.reviewInputLevel()
-                        guard !Task.isCancelled, listening, let self, decision.pending else { return }
-                        if let level {
-                            audio.observe(level,started:started,decision:decision)
-                            if audio.interrupted { return }
-                        }
-                        do { try await clock.sleep(until:clock.now + .milliseconds(60)) } catch { return }
-                    }
-                }
-                defer { monitor.cancel() }
-                yes = await decision.ask(seconds:seconds,countdown:{ [weak self] remaining in
-                    if remaining == 0, listening, !(await audio.quietThroughDeadline(clock:clock)) { return false }
-                    return readyToSend() && self?.bubble.countdown(remaining) == true
-                },visible:{ [weak self] in self?.bubble.countdown(seconds) == true })
-                unavailable = !yes && decision.source == .interrupted && state.active && !state.paused
-            } else {
-                unavailable = true
-                yes = false
-            }
+            panel.beginCountdown(label,seconds:seconds,at:own?.reviewPoint)
+            defer { panel.endCountdown() }
+            bubble.showReviewMic(listening:listening)
+            bubble.showTab(works:shortcut.reviewTab(sendEarly))
+            panel.countdown(seconds)
+            own?.reviewShown(timed:true)
+            yes = await decision.ask(seconds:seconds) { panel.countdown($0) }
         } else {
             manualTab()
             own?.explicitReview()
             update(.confirm,label + "\n\(Decision.explicitHint)")
+            bubble.showReviewMic(listening:listening)
+            // Observe AppKit visibility on the next main-actor turn. Never
+            // wait for this observation or use it to authorize an action.
+            let observation = Task { @MainActor [weak self,weak own] in
+                guard let self, !Task.isCancelled, decision.pending, bubble.explicitReviewVisible else { return }
+                own?.reviewShown(timed:false)
+            }
+            defer { observation.cancel() }
             yes = await decision.ask()
         }
         bubble.reviewShortcut = nil
@@ -732,32 +825,71 @@ import TandemMemory
         let words = afterReview
         afterReview = nil
         if let loop, loop !== own { return false }
-        own?.reviewSource = unavailable ? "unavailable" : decision.source.rawValue
+        // Escape can arrive after the timer resolved its continuation
+        // but before this task resumed. It still cancels, and so does the
+        // model's stop, which cancels this task.
+        let escaped = reviewExecutor?.reviewOpen == true && reviewExecutor?.reviewEscapePressed == true
+        let stopped = Task.isCancelled
+        let approved = yes && !escaped && !stopped
+        if escaped { own?.reviewSource = "escape" }
+        else { own?.reviewSource = decision.source.rawValue }
         keys.endDecision()
-        bubble.releaseFocus()
+        if approved || !writing { bubble.releaseFocus() }
         guard state.active else { return false }
-        if unavailable { update(.deny,"Countdown unavailable. Draft kept.") }
+        if escaped || stopped { update(.deny,"Cancelled. Nothing ran.") }
         else if !yes && decision.expired {
             own?.reviewExpired()
             update(.deny,"Review expired. No action taken.")
         }
-        else if audio.interrupted { update(.deny,"Sound detected. Message held.") }
-        else if yes { update(.yes,timed ? "Sending…" : "Approved. Checking the target…") }
+        else if !yes && decision.source == .interrupted {
+            update(.deny,"Review interrupted. Nothing ran.")
+        }
+        else if yes { update(.yes,"Approved. Checking the target…") }
         else { update(.deny,"Declined. Nothing was sent, deleted or paid. The session is open.") }
         if !yes, let words, let own {
             // After this returns the denial is recorded for the request it belongs to. Then the words go.
             Task { @MainActor [weak self, weak own] in self?.continueAfterReview(words,in:own) }
         }
-        return yes
+        approvedByCard = approved
+        reviewExecutor?.approvedPressRan = false
+        if !approved { clickedApproval = false }
+        return approved
+    }
+    // Letters are going into Tandem's field right now. The field keeps the keyboard, so none lands in another app.
+    private var lettersUntil: ContinuousClock.Instant?
+    private var writing: Bool { bubble.editing && lettersUntil.map { clock.now < $0 } == true }
+    // The user types while a send counts down: a takeover, from the first letter.
+    // A Yes/No card stays, because its answer can be typed.
+    private func correcting() -> Bool {
+        guard decision.pending, let loop, loop.timedReview else { return false }
+        loop.yieldToEditor()
+        return true
     }
     func handle(_ e: ObservedInput) -> Bool {
         guard !e.isOurs else { return true }
         if let reason = keys.stopReason(e) { stop(reason,control:.inputTap); return true }
+        let release = e.kind == .keyUp || physical.releases(e)
         physical.observe(e,now:clock.now)
+        // A press on the card belongs to it until the button comes up, also when the card has gone meanwhile.
+        let own = cardPress && [.mouseUp,.mouseDrag].contains(e.kind)
+        // A pinned note is outside the card, so a click on it cancels a send that counts down (SPEC 2.1). The note gets the click too.
+        let noted = e.kind == .mouseDown && decision.pending && loop?.timedReview == true && bubble.noteInput(e)
+        if e.kind == .mouseDown { cardPress = decision.pending && !noted && bubble.controlInput(e) }
+        else if e.kind == .mouseUp { cardPress = false }
+        if e.keyCode == Keys.escapeKeyCode, reviewExecutor?.reviewOpen == true || decision.pending {
+            if e.kind == .keyDown && !e.repeated { decision.resolve(false,source:.escape) }
+            return true
+        }
+        let letter = e.kind == .keyDown && e.keyCode != Keys.codes["return"] && e.keyCode != Keys.codes["tab"] && bubble.controlInput(e)
+        if letter { lettersUntil = clock.now + physical.quiet.keys }
         // Until the startup frame and input monitors are ready there is
         // no work to revoke. Local emergency shortcuts were handled above.
         if !ready || state.paused { return true }
-        if clickedApproval && e.kind == .mouseMove { return true }
+        if own { return true }
+        // Moving the pointer alone stops no send until its press has run. The hand that clicked Yes still moves after it.
+        if e.kind == .mouseMove, reviewing || clickedApproval || (approvedByCard && reviewExecutor?.approvedPressRan == false) { return true }
+        // Letting go of a key that was held when the card ended takes over nothing.
+        if approvedByCard && release { return true }
         // A click into the text field during an action takes control first, so
         // nothing Tandem is typing can land in the user's draft.
         if state.phase == .acting || state.phase == .thinking, e.kind == .mouseDown, bubble.fieldInput(e) { return false }
@@ -768,14 +900,15 @@ import TandemMemory
             return true
         }
         if e.kind == .keyDown && !e.repeated {
-            if e.keyCode == Keys.escapeKeyCode, decision.pending { decision.resolve(false,source:.escape); return true }
             if state.phase == .listening || decision.pending {
                 let shortcut = Shortcut(rawValue:UserDefaults.standard.integer(forKey:"shortcut")) ?? .control
                 if shortcut.matches(e) { return true }
             }
         }
         if e.kind == .flagsChanged || e.kind == .keyUp { return true }
+        if noted { return false }
         if (e.kind == .mouseDown || e.kind == .mouseUp), bubble.controlInput(e) { return true }
+        if letter, correcting() { return true }
         if decision.pending || state.phase == .listening {
             if e.kind == .mouseMove || bubble.controlInput(e) { return true }
         }
@@ -857,7 +990,8 @@ struct PhysicalInput {
     private var held = Set<UInt16>()
     private var pointerDown = false
     private(set) var quietUntil: ContinuousClock.Instant
-    init(now: ContinuousClock.Instant = .now) { quietUntil = now }
+    private(set) var typingUntil: ContinuousClock.Instant
+    init(now: ContinuousClock.Instant = .now) { quietUntil = now; typingUntil = now }
     private var modifiers: UInt64 = 0
 
     mutating func observe(_ e: ObservedInput, now: ContinuousClock.Instant = .now) {
@@ -867,6 +1001,7 @@ struct PhysicalInput {
         let typing = [.keyDown,.keyUp,.flagsChanged].contains(e.kind)
         let deadline = now.advanced(by:typing ? quiet.keys : quiet.pointer)
         quietUntil = max(quietUntil, deadline)
+        if typing { typingUntil = max(typingUntil, deadline) }
         modifiers = e.flags & Keys.flags(for:["cmd","shift","control","option","fn"])
         switch e.kind {
         case .keyDown: if let key = e.keyCode { held.insert(key) }
@@ -877,6 +1012,10 @@ struct PhysicalInput {
         }
     }
 
+    // A modifier that comes up. One that goes down adds a flag.
+    func releases(_ e: ObservedInput) -> Bool {
+        e.kind == .flagsChanged && e.flags & Keys.flags(for:["cmd","shift","control","option","fn"]) & ~modifiers == 0
+    }
     var released: Bool {
         held.isEmpty && modifiers == 0 && !pointerDown
     }

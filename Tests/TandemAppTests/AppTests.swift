@@ -198,8 +198,11 @@ import TandemInput
     #expect(close.sendAction(close.action,to:close.target))
     #expect(!stopped && closed == 1 && bubble.minimized && output.string == "1 to 20")
     bubble.show(focus:true)
+    // A card leaves the microphone as it is. The button says what it would do and waits for the card.
+    bubble.render(.waiting,"Send?",confirming:true,active:true,microphoneMuted:true)
+    #expect(mute.title == "Unmute" && !mute.isEnabled && mute.toolTip == "Microphone muted")
     bubble.render(.waiting,"Send?",confirming:true,active:true,microphoneMuted:false)
-    #expect(mute.title == "Muted" && !mute.isEnabled)
+    #expect(mute.title == "Mute" && !mute.isEnabled && mute.toolTip == "Microphone on")
     #expect(buttons.contains { !$0.isHidden && $0.title == "Stop" && $0.isEnabled })
     for message: String? in [nil,"Typed result"] {
         bubble.render(.listening,message,active:true)
@@ -495,3 +498,14 @@ func refusedSaveStopsWithOriginalStatus(_ code: OSStatus) throws {
     input.observe(.init(kind:.flagsChanged,time:14))
     #expect(input.released)
 }
+
+#if DEBUG
+@MainActor @Test func voiceCheckRequiresWholeValue() {
+    for answer in ["4", "Four.", "Four!", "Two plus two equals 4."] {
+        #expect(AppTest.voiceAnswerMatches(answer))
+    }
+    for answer in ["14", "4.5", "forty", "fourteen", "4,000", "1.4", "-4", "4th", "4:20", "4 or 5", "not 4, it’s 5", "5 or 4", "four or five"] {
+        #expect(!AppTest.voiceAnswerMatches(answer))
+    }
+}
+#endif

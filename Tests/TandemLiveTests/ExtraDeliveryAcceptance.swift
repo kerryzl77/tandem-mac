@@ -11,12 +11,18 @@ import Testing
 // All writes go to one synthetic text field. A disconnect here drops all queued results.
 // Assertions are acceptance conditions: a failure is a gap in the tested build.
 @MainActor private final class ScriptChannel: Brain, SessionLog, EventPoster {
+    // Historical packet replay.
+    var legacyActions = true
     let (events, continuation) = AsyncStream<Data>.makeStream()
     var frameID = ""
-    var outputCount = 0
+    var outputCount = 0, creates = 0, lastOutput = ""
     func connect(key: String) async throws {}
     func send(_ event: Object) throws {
-        if (event["item"] as? Object)?["type"] as? String == "function_call_output" { outputCount += 1 }
+        if event["type"] as? String == "response.create" { creates += 1 }
+        if let item = event["item"] as? Object, item["type"] as? String == "function_call_output" {
+            outputCount += 1
+            lastOutput = String(describing:item["output"] ?? "")
+        }
     }
     func close() { continuation.finish() }
     func write(_ direction: String, _ event: Object) {}
@@ -103,7 +109,8 @@ import Testing
         #expect(channel.frameID != old.frameID)
     }
     // nil means a wait. Each array is exactly one model action, regardless of command count.
-    func act(_ chunks:[String?]) async throws {
+    // Late: it belongs to a response that a newer typed request has replaced. It is answered and does not run.
+    func act(_ chunks:[String?], late:Bool = false) async throws {
         let channel = try #require(connections.last)
         let previous = channel.outputCount, image = channel.frameID
         let commands:[Object] = chunks.map { s in if let s { return ["do":"type","text":s] }; return ["do":"wait","ms":100] }
@@ -114,7 +121,15 @@ import Testing
         try channel.receive(["type":"response.output_item.done","item":["type":"function_call","name":"act","call_id":"A\(action)","arguments":args]])
         try channel.receive(["type":"response.completed"])
         try await awaitState("queued action output") { channel.outputCount > previous }
-        #expect(image != channel.frameID)
+        #expect((image == channel.frameID) == late)
+    }
+    var creates: Int { connections.last?.creates ?? 0 }
+    var lastOutput: String { connections.last?.lastOutput ?? "" }
+    func say(_ words:String) async throws {
+        action += 1
+        for event in [["type":"response.created","response":["id":"R\(action)"]],["type":"response.output_text.done","response_id":"R\(action)","text":words],
+                      ["type":"response.completed","response":["id":"R\(action)"]]] as [Object] { try connections.last?.receive(event) }
+        for _ in 0..<250 { await Task.yield() }
     }
     func loseHello(_ chunks:[String?] = ["hello"]) async throws {
         try await start()
@@ -134,14 +149,15 @@ import Testing
         defer { d.stop() }
         try await d.loseHello()
         try await d.act(["hello"])
-        try #require(d.holds == 1 && d.field == "hello")
+        try #require(d.holds == 0 && d.field == "hellohello")
         try await d.disconnect()
         #expect(d.seed.contains("hello"), "Lost description of uncertain action on second reconnect")
         try await d.act(["hello"])
         d.report("secondDrop")
-        #expect(d.field == "hello" && d.submissions == 1 && d.holds == 2)
+        #expect(d.field == "hellohellohello" && d.submissions == 3 && d.holds == 0)
     }
 
+    // The connection note tells the model what ran. A repeat is its decision and runs once per call.
     @Test(arguments:["identity","split","suffixWait","prefixWait","middleWait","reverseSplit","reverseWait"])
     func equivalentWorkIsHeld(shape:String) async throws {
         let d = TextFieldRun()
@@ -159,7 +175,7 @@ import Testing
         try await d.loseHello(first)
         try await d.act(retry)
         d.report(shape)
-        #expect(d.field == "hello" && d.submissions == 1 && d.holds == 1)
+        #expect(d.field == "hellohello" && d.submissions == 2 && d.holds == 0)
     }
 
     @Test(arguments:["different","splitDifferent","sharedPrefix","sharedSuffix","caseChanged"])
@@ -182,25 +198,35 @@ import Testing
     }
 }
 
-// Characterize a conservative hold. A fresh request deliberately asks for the same literal in
-// a second blank field. No second GUI target is actually opened. The model supplies a new ID.
-// This prints the cost of protecting an identical command and allows either safe resolution.
+// The same literal is asked for again, in a second blank field. After the loss the app has asked about the open
+// request by itself, and the service answers that question first. An action of that older answer was proposed
+// before the typed words: it does not run, and its result says so. The answer to the typed request runs at once.
 extension ExtraDeliveryAcceptance {
-    @Test func sameTextInNewRequestedField() async throws {
+    @Test(arguments:["olderAnswerActs","olderAnswerSpeaks","questionAnsweredBefore"])
+    func sameTextInNewRequestedField(older:String) async throws {
         let d = TextFieldRun()
         defer { d.stop() }
         try await d.loseHello()
-        let firstField = d.field
+        try await d.awaitState("question after the loss") { d.creates == 1 }
+        if older == "questionAnsweredBefore" {
+            // Text alone after the loss brings the one reminder of SPEC 4.2.3. Its answer closes the request.
+            try await d.say("The word is in the field.")
+            try await d.awaitState("one reminder") { d.creates == 2 }
+            try await d.say("The word is in the field.")
+            #expect(d.creates == 2)
+        }
+        let firstField = d.field, asked = d.creates
         d.field = ""
         let accepted = try await d.loop.submit("Now type hello once in the second blank field.")
         try #require(accepted)
-        for _ in 0..<250 { await Task.yield() }
-        try await d.act(["hello"])
-        d.report("sameTextSecondFieldFirstTry")
-        if d.holds == 1 {
-            try await d.act(["hello"])
-            d.report("sameTextSecondFieldRetry")
+        try await d.awaitState("typed request") { d.creates == asked + 1 }
+        if older == "olderAnswerActs" {
+            try await d.act(["hello"],late:true)
+            #expect(d.submissions == 1 && d.field.isEmpty && d.lastOutput.contains("interrupted"))
         }
-        #expect(firstField == "hello" && d.field == "hello" && d.submissions == 2)
+        if older == "olderAnswerSpeaks" { try await d.say("The word is in the field.") }
+        try await d.act(["hello"])
+        d.report("sameTextSecondField " + older)
+        #expect(firstField == "hello" && d.field == "hello" && d.submissions == 2 && d.holds == 0)
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon
 import TandemCapture
 import TandemLive
 import TandemCore
@@ -32,8 +33,8 @@ public enum Request {
 struct SessionAudio {
     var muted = false
     var confirming = false
-    var listeningForCancel = false
-    var input: Bool { !muted && (!confirming || listeningForCancel) }
+    // The microphone stays open during a card. The model hears the user and can stop it.
+    var input: Bool { !muted }
     // The voice channel can speculate about retries after the local UI declined.
     // Leave input available for the next user turn. The app supplies the outcome.
     var suppressAfterDenial = false
@@ -48,9 +49,8 @@ struct SessionAudio {
     private weak var connection: Session?
     private var audio = SessionAudio() {
         didSet {
+            // Muting stops new sound. Words already said still reach the model.
             connection?.setAudio(input:audio.input,output:audio.output)
-            guard !audio.input, brain?.cancelRecovery(audio.muted ? "mute" : "confirmation") == true else { return }
-            if !audio.confirming { onSpeechStandby?() }
         }
     }
     public var microphoneMuted: Bool { audio.muted }
@@ -76,6 +76,7 @@ struct SessionAudio {
     package private(set) var onStandby = false
     package private(set) var responseInFlight = false
     package var onResponseActivity: ((Bool) -> Void)?
+    package var betweenCalls: Bool { brain?.betweenCalls == true }
     public func standby(_ enabled: Bool) { onStandby = enabled }
     public var onReady: (() -> Void)?
     public var onAnswer: ((String) -> Void)?
@@ -84,18 +85,46 @@ struct SessionAudio {
     public var onSpeech: (() -> Void)?
     package var onRecovery: ((String) -> Void)?
     public var onAct: (() -> Void)?
+    public var onActEnd: (() -> Void)?
     package var editingRequest: () -> Bool = { false }
     // Keep the previous answer during background checks. A completed task
     // has a real result for the panel, even while the host still owns the turn.
     public var waitingForWatchResult: Bool { brain?.hostTurn == true && waking?.completed != true }
     public var actionPhrase: String { brain?.actionPhrase ?? "" }
+    /// Returns the cards actually visible after this command. Nil means unavailable.
+    public var scratchpad: ((ScratchpadCommand) -> [ScratchpadCard]?)?
     public var showText: ((String) -> Bool)?
-    static let displayTool: Object = [
-        "type":"function", "name":"show_text",
-        "description":"When asked to print or show text on screen, display it directly in a persistent overlay while work continues. Use plain text, up to 4096 characters. No document or external message is created.",
-        "parameters":["type":"object","properties":["text":["type":"string","maxLength":4096] as Object],
-                      "required":["text"],"additionalProperties":false] as Object
-    ]
+    public enum PinnedTextOperation: String { case status, dismiss }
+    /// Return actual visibility after the operation, or nil for a detached session.
+    public var pinnedText: ((PinnedTextOperation) -> Bool?)?
+    private var cards = Scratchpad()
+    private var legacyNote: ScratchpadCard?
+
+    // Hosts with only the original one-note callbacks share the same tool handler.
+    private func panel(_ command: ScratchpadCommand) -> [ScratchpadCard]? {
+        if let scratchpad { return scratchpad(command) }
+        // The single-note host can only add in its default position to an empty panel.
+        if case .add(_,_,let anchor) = command {
+            let empty = pinnedText.map { $0(.status) == false } ?? (legacyNote == nil)
+            guard anchor == .automatic, empty else { return nil }
+        }
+        switch command {
+        case .status: break
+        case .add(let id,let text,_), .replace(let id,let text):
+            guard showText?(text) == true else { return nil }
+            legacyNote = .init(id:id,text:text,anchor:.automatic)
+        case .dismiss, .clear:
+            guard let visible = pinnedText?(.dismiss) else { return nil }
+            if !visible { legacyNote = nil }
+        case .move: return nil
+        }
+        if let pinnedText {
+            guard let visible = pinnedText(.status) else { return nil }
+            if !visible { return [] }
+        }
+        return legacyNote.map { [$0] } ?? []
+    }
+
     public var onStop: ((String) -> Void)?
     public var onApprovedBatchEnd: (() -> Void)?
     public var onRequestStop: (() -> Void)?
@@ -128,6 +157,7 @@ struct SessionAudio {
         do { try await brain.reassess() }
         catch where stopped == nil && (paused || arrival != ticket) { return }
     }
+    public var clearPointers: (([CGPoint]) -> Bool)?
     public var clearPointer: ((CGPoint) -> Bool)?
     public var describeConfirmation = false
     public private(set) var renderedBuffers = 0
@@ -147,6 +177,9 @@ struct SessionAudio {
     // Remember only the request numbers, for the lifetime of the existing history.
     private var cancelledSends = Set<Int>()
     package var requests: [String] { history.map(\.text) }
+    // Everything said and done in this session, for the next connection. Never written to disk.
+    package let conversation = Conversation()
+    var secureInput: () -> Bool = { false }      // A password field has the keyboard.
     public var onTitle: ((String?) -> Void)?     // The task to show in the composer.
     public var onGap: ((Bool) -> Void)?          // True while there is no connection.
     public var onNotice: ((String) -> Void)?
@@ -165,8 +198,6 @@ struct SessionAudio {
     }
     public var reconnecting: Bool { tasksEnabled && gaps.current }
     // The user said No to an action. It stays denied, across a reconnect too, until they ask again.
-    private var pendingQuestion: ToolBridge.Review.Change?
-    private var clarificationDraft: (request:Int, window:AXUIElement, message:ToolBridge.Message, shown:Bool)?
     package private(set) var denialStanding = false
     private var liveness = Liveness()
     public var openTasks: Int { tasksEnabled ? board.open.count : 0 }
@@ -185,191 +216,232 @@ struct SessionAudio {
     private var lastEffect: String?
     private var effects = 0
 
-    // The goal a reviewed action belongs to. The model named it in this request, or a check is on
-    // it. With no goal named, a single goal being worked on is the one. With several and none
-    // named, the action is tied to no goal: a watch or another request's goal is never blamed.
-    // The model named a task with a tasks call in this user turn or this check. A check on one
-    // watch names it. The task of an earlier turn, the first of several and the words of the
-    // goal are never used to pick one.
-    private var named = false
+    // The goal a card belongs to: the one task this request named, or the one watch that is being
+    // checked. Being touched last, or being the only open goal, says nothing about the card.
+    private var namedTasks = Set<String>()      // Every task this request named.
     private weak var tasked: LiveBrain?   // The connection whose reviews count. An older one is ignored.
     private var reviewed: (goal: String, revision: Int, turn: Int, peer: ObjectIdentifier)?
     // Counts each time the user asks: every typed submission, even of the same words, and every
     // spoken request Live hands over as new. Where a standing No is lifted, this moves. A request's
     // number in the history does not move for repeated words, so approvals are counted here.
-    private var bodyEdits = RoutineSend.BodyEdits()
     private var selectedFile: String?
     private var approvalTurn = 0 {
         didSet {
-            finishSubmission()
-            attempted.removeAll()
-            bodyEdits = RoutineSend.BodyEdits()
             selectedFile = nil
-            unavailableDraft = nil
-            interruptedDraft = nil
-            pendingSubmission = nil
-            expectedAssistantDraft = nil
-            expectedEditor = nil
         }
     }
-    // Local only. A different click coordinate, Return, or a replacement peer
-    // must not reopen the same submission once dispatch may have happened.
-    private var attempted: [ToolBridge.Message] = []
-    // A status question starts a new turn but the watch is still the same
-    // request. Remember the attempted update without storing the draft or AX
-    // elements past the turn. The process-local fingerprint can only veto.
-    private struct Update: Hashable {
-        let request: Int
-        let fingerprint: Int
-        init(_ request: Int, _ message: ToolBridge.Message) {
-            self.request = request
-            var hash = Hasher()
-            hash.combine(message.destination)
-            hash.combine(message.payload)
-            fingerprint = hash.finalize()
+    // What went out in this session, so a card and its result can say that a message like
+    // this was already posted. It is a fact for the user and the model. It holds nothing back.
+    private struct Posted {
+        let destination: String, payload: String, files: Set<String>
+        var at: Date
+        // What this Mac read on the screen, and what the model declared. Empty where unknown.
+        let read: (to: String, text: String), said: (to: String, text: String)
+        var effect = "", answers = 0       // Its entry in the ledger, and the answers given before its result.
+        var button: Int?                   // The command whose click opened the card for its button's name.
+        // Its input went out, and there is no result, no complete one, or none that the model is known to have had.
+        var uncertain = true
+        init(_ message: ToolBridge.Message, files: [String], at: Date,
+             read: (to: String, text: String) = ("",""), said: (to: String, text: String) = ("","")) {
+            self.read = (read.to.lowercased(),RoutineSend.comparisonPayload(read.text))
+            self.said = (said.to.lowercased(),RoutineSend.comparisonPayload(said.text))
+            destination = message.destination.lowercased()
+            payload = RoutineSend.comparisonPayload(message.payload)
+            self.files = Set(files.map { $0.lowercased() })
+            self.at = at
+        }
+        func like(_ message: ToolBridge.Message, files names: [String]) -> Bool {
+            let other = Self(message,files:names,at:at)
+            guard payload == other.payload, files == other.files, !payload.isEmpty || !files.isEmpty else { return false }
+            return destination.isEmpty || other.destination.isEmpty || destination == other.destination
+        }
+        // Another message for certain: the screen showed another recipient or text both times, or the model named
+        // another one both times. What is unknown on one side rules nothing out.
+        func differs(from other: Self) -> Bool {
+            func apart(_ a: (String,String),_ b: (String,String)) -> Bool {
+                if !a.0.isEmpty, !b.0.isEmpty { return a.0 != b.0 }
+                return !a.1.isEmpty && !b.1.isEmpty && a.1 != b.1
+            }
+            return apart((read.to,said.to),(other.read.to,other.said.to)) || apart((read.text,said.text),(other.read.text,other.said.text))
+                || !files.isEmpty && !other.files.isEmpty && files != other.files
+        }
+        private var time: String { at.formatted(date:.omitted,time:.shortened) }
+        var fact: String {
+            "A message like this was already posted at \(time)." + (uncertain ? " Its delivery is not confirmed, so the message may arrive twice." : "")
+        }
+        var doubt: String { "A send at \(time) has no confirmed delivery. If this is the same message, it may arrive twice." }
+    }
+    // The connection has ended. The model had the result of a send if it acted on it or answered after it.
+    // Otherwise the delivery is uncertain, and what the model says later confirms nothing.
+    private func doubtUnseenSends() {
+        for index in posted.indices where answers == posted[index].answers {
+            if ledger.entries.last(where:{ $0.callID == posted[index].effect })?.state == .finished { posted[index].uncertain = true }
         }
     }
-    private var updates = Set<Update>()
-    private var pendingSubmission: (message: ToolBridge.Message, activations: Int, update: Update?)?
-    // This also runs when the connection disappears after review, before
-    // the execution closure is reached. A pointer move alone cannot send.
-    private func finishSubmission() {
-        guard let pending = pendingSubmission else { return }
-        pendingSubmission = nil
-        guard executor.activations == pending.activations else { return }
-        if let update = pending.update { updates.remove(update) }
-        if attempted.last == pending.message {
-            attempted.removeLast()
-            interruptedDraft = pending.message
-        }
-    }
-    // Preserve evidence of an unsubmitted edit through one spoken follow-up.
-    // This grants no authority. The next action needs its own instruction,
-    // matching live editor, complete text and a fresh review.
-    private var unreadEdit: (request:Int, task:String?, revision:Int?, text:String, editor:DesktopSafety.EditorIdentity)?
-    private var expectedAssistantDraft: String?
-    private var expectedEditor: DesktopSafety.EditorIdentity?
+    private var answers: Int { conversation.items.count { if case .assistant = $0 { true } else { false } } }
+    private var posted = [Posted]()
+    private var pendingSubmission: Posted?
     private var newSpeech = false
-    // A complete replacement can repair a failed insertion. Appending text
-    // to a partial or unrelated draft cannot silently make it eligible.
-    package func assistantEdit(previous: String?, expected: String, editor:DesktopSafety.EditorIdentity? = nil) {
-        unreadEdit = nil
-        let continues = previous.map { DesktopSafety.matchesAssistantText($0,expectedAssistantDraft) } == true && editor == expectedEditor
-        expectedAssistantDraft = previous == nil || continues ? expected : ""
-        expectedEditor = editor
-    }
-    // Keep a failed timer local to this addressed draft and request,
-    // even when the model changes controls or the connection rotates.
-    private var unavailableDraft: ToolBridge.Message?
-    private var interruptedDraft: ToolBridge.Message?
-    private var voiceCancelledDraft: ToolBridge.Message?
-    // Local veto only. An old edit can arrive after another send, a status
-    // question or a peer change. Retain only the recipient per request.
-    private var abandoned: [Int:String] = [:]
-    private var lastReviewTurn: Int?
     public private(set) var timedReview = false
-    public private(set) var reviewSeconds = 5
+    public let reviewSeconds = 5
     public private(set) var reviewPoint: CGPoint?
     package var reviewSource = "unknown"
     private var expiredReview = false
-    public func reviewInputLevel() async -> Double? {
-        guard timedReview, audio.listeningForCancel, audio.input else { return nil }
-        return await connection?.inputLevel()
-    }
-    public func explicitReview() { audio.listeningForCancel = false; timedReview = false }
-    public func reviewExpired() { expiredReview = true }
-    package static let expiredAnswer = "The review expired before you answered. That action did not run."
 
-    private func reviewedGoal(host: Bool) -> String? {
-        let open = board.open
-        if named, let id = currentTask, open.contains(where:{ $0.id == id }) { return id }
-        let inPlay = goalsInPlay(host:host)
-        guard inPlay.count == 1 else { return nil }
-        // The only open goal is a watch that is waiting. The user's new words may have nothing
-        // to do with it, so it is not tied to the action. The watch still finishes on its own.
-        if !host, open.first(where:{ $0.id == inPlay[0] })?.state == .waiting { return nil }
-        return inPlay[0]
+    package func reviewShown(timed: Bool) {
+        log.write("local",["type":"review_shown","timed":timed,"turn":approvalTurn])
     }
-    // The goals an unnamed action could belong to: the watches being checked in a check, and
-    // in a turn of the user's every open goal, watches included.
-    private func goalsInPlay(host: Bool) -> [String] {
-        let open = board.open
-        if host { return board.checked.filter { id in open.contains { $0.id == id } } }
-        return open.map(\.id)
+    public func explicitReview() { timedReview = false }
+    public func reviewExpired() { expiredReview = true; brain?.cardExpired = true }
+    package static let expiredAnswer = "Tandem's record: the card expired. The action did not run. 0 inputs were posted."
+    // Tandem's own record of the cards in the current request. It stands beside what the model says
+    // and never replaces it. Outcomes and counts only, so it can also go beside a claim kept in memory.
+    private var cardFacts = [(text: String, ran: Bool, request: Int)]()
+    private var cardEnd: (end: TaskBoard.Stopped.End, request: Int)?    // How the last card ended, and the request it was opened in. Nil if its action ran.
+    private var ranBefore: Int { cardFacts.filter { $0.ran && $0.request == requestNumber }.count }
+    private var workedSince = false         // The request after that one did something on the Mac itself.
+    private var factsRequest = 0                    // The newest request they belong to.
+    // The act on the card and its task, fixed when the act is accepted.
+    private struct Card { var call: String?, goal: String?, revision: Int?, request: Int, heard: Int }     // heard: words that had arrived.
+    private var card: Card?
+    private var effectCard: Card?           // The approved card whose action is executing.
+    private var effectCall: String?         // The call that is executing, fixed when it starts.
+    private var effectAct: Act?
+    private var effectHidden = false        // A password field had the keyboard when it started.
+    private var effectPosts = 0             // The input events that had gone out when it started.
+    private var approvedCard: (end: String, card: Card, host: Bool, turn: Int)?
+    private var cardRecord: String? {
+        cardFacts.isEmpty ? nil : "Tandem's record: " + cardFacts.map(\.text).joined(separator:" ")
+    }
+    // `end`: nil once the press of the card has run. `turn`: the one the card was opened in. A typed request
+    // that began before the card was recorded is another one. Spoken words over a card are about that card.
+    private func recordOutcome(_ text: String, _ end: TaskBoard.Stopped.End?, card: Card, host: Bool, turn: Int) {
+        if !host, turn == approvalTurn || history.last?.spoken == true {
+            cardFacts.append((text,end == nil,card.request))
+            cardEnd = end.map { ($0,card.request) }
+            workedSince = false
+            // Words said over the card wait until it has ended. They become the next request, about this card.
+            let waiting = requestNumber == card.request && (brain?.since.count ?? 0) > card.heard
+            factsRequest = requestNumber + (waiting ? 1 : 0)
+        }
+        if let end { board.cardStopped(card.goal,end,request:card.request) }
+        if let goal = card.goal { board.record(goal,text) }
+        conversation.event(Conversation.record + text)
+    }
+    // Beside the reply, when an action of this request did not run.
+    private func recordBeside(_ live: LiveBrain?) -> String? {
+        guard let live, !live.hostTurn else { return nil }
+        if let cardRecord { return cardFacts.allSatisfy(\.ran) ? nil : cardRecord }
+        let earlier = live.answeredEarlier ?? ""
+        if live.answeredDeclined { return (expiredReview ? Self.expiredAnswer : LiveBrain.declinedAnswer) + earlier }
+        if live.answeredWithheld { return LiveBrain.withheldAnswer + (live.invalidReviewMessage.map { " " + $0 } ?? "") + earlier }
+        return nil
+    }
+
+    // A note pinned during a check belongs to the watch it is about: the one named, or each one
+    // that is checked. A watch that is done keeps its note.
+    private var noteOwners: [TaskBoard.Item] {
+        let checks = board.checked.compactMap { id in board.items.first { $0.id == id } }
+        let named = checks.filter { namedTasks.contains($0.id) }
+        return named.count == 1 ? named : checks
+    }
+
+    private var cardTask: String? {
+        let mine = board.open.filter { namedTasks.contains($0.id) }
+        return mine.count == 1 ? mine[0].id : nil
+    }
+    private func newCard(_ call: String?) -> Card {
+        let goal = cardTask
+        return Card(call:call,goal:goal,revision:board.items.first { $0.id == goal }?.revision,request:requestNumber,heard:brain?.since.count ?? 0)
+    }
+    // A transcript tail alone may still belong to an active typed
+    // response. Change ownership only when Live accepts a new spoken turn.
+    private var speechReplacingTyped: Int?
+    // The newest event counts: a later approval, or words after a stop, end that stop's state.
+    // The conversation record keeps both in order.
+    private func endDenial(_ live: LiveBrain) {
+        denialStanding = false
+        audio.suppressAfterDenial = false
+        live.endRefusal()
+    }
+    private func noteSpokenRequest() {
+        if taskEntry != nil {
+            endEntry(.paused)
+            speechReplacingTyped = requestNumber
+        }
+        newSpeech = false
+        noteRequest("")
     }
     private func noteRequest(_ text: String) {
         expiredReview = false
+        // Spoken words can be announced again when they are handed over. What a card did under them stays.
+        if !text.isEmpty || factsRequest < requestNumber { cardFacts = []; cardEnd = nil }
         if audio.suppressAfterDenial { audio.suppressAfterDenial = false }
         guard tasksEnabled else { return }
         if !text.isEmpty, cancelledSends.contains(requestNumber) || history.last?.spoken == true || history.last?.text != text {
             addRequest(text,spoken:false)
         }
-        pendingQuestion = nil
+        conversation.user(text)
         denialStanding = false
         approvalTurn += 1
-        named = false
+        namedTasks = []
         strandedPeers = 0
-        finishCheck()
+        finishCheck(userArrived:true)
         board.userSpoke()
     }
     private var requestWindow: AXUIElement?
     var activeWindow: () -> AXUIElement?
     private func addRequest(_ text: String, spoken: Bool) {
-        if spoken { requestWindow = activeWindow() }
-        if !updates.isEmpty {
-            let open = Set(board.open.map(\.request))
-            updates = updates.filter { open.contains($0.request) }
+        if spoken {
+            // Spoken requests get a memory entry only when answered. Release
+            // the preceding request's board marker at the first words instead.
+            clearBoardRequest()
+            requestWindow = activeWindow()
         }
         requestNumber += 1
-        if let edit = unreadEdit, requestNumber > edit.request + 1 { unreadEdit = nil }
-        if let draft = clarificationDraft, requestNumber > draft.request + 1 { clarificationDraft = nil }
         history.append((text,spoken))
         if history.count > 20 {
             let number = requestNumber - history.count + 1
             history.removeFirst()
             cancelledSends.remove(number)
-            abandoned.removeValue(forKey:number)
         }
     }
 
-    // Only one current, undeclined watch can use its own request. Later
-    // instructions can withdraw a timed review, never create one.
-    private var watchRequest: TaskBoard.Item? {
-        guard board.checked.count == 1, let id = board.checked.first,
-              let item = board.open.first(where:{ $0.id == id && $0.state == .waiting }),
-              !board.isDeclined(id), board.checkRefusal() == nil,
-              item.watch?.deadline.map({ $0 > clock.now }) ?? true else { return nil }
-        return item
-    }
 
     package func attachTasks(_ live: LiveBrain) {
         guard tasksEnabled else { return }
         live.rotateHistory = true
+        live.conversation = conversation
         live.appTools = ["tasks"]
-        if showText != nil { live.appTools.insert("show_text") }
+        if scratchpad != nil || showText != nil { live.appTools.insert("show_text") }
+        if scratchpad != nil || pinnedText != nil {
+            live.appTools.insert("pinned_text")
+            live.pinnedCards = { [weak self, weak live] in
+                guard let self, let live, live === tasked, stopped == nil else { return nil }
+                return panel(.status)?.map(\.descriptor)
+            }
+            live.pinnedTextOpen = { [weak live] in live?.pinnedCards?().map { !$0.isEmpty } }
+        }
         live.appTool = { [weak self, weak live] name, json, user in
             guard let self else { return ["status":"failed"] }
-            if name == "show_text" {
-                guard let live, live === tasked, !paused, stopped == nil,
-                      user || (live.hostTurn && watchRequest?.showUpdates == true),
-                      let fields = try? JSONSerialization.jsonObject(with:Data(json.utf8)) as? Object,
-                      let text = fields["text"] as? String, text.count <= 4096,
-                      !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-                      log.safe(text) == text, showText?(text) == true else {
-                    return ["status":"failed","reason":"No text displayed. Requires a user request and 1–4096 characters."]
+            if name == "pinned_text" || name == "show_text" {
+                guard let live, live === tasked, !paused, stopped == nil else {
+                    return ["status":"failed","reason":"The user has taken over or the session has ended."]
                 }
-                live.noteProgress()
-                return ["status":"ok","displayed":true]
+                // A watch may pin and update a note of its own. The user's cards are changed in the user's turn.
+                guard user || name == "show_text" else {
+                    return ["status":"failed","reason":"The app started this turn. pinned_text works in a turn the user started."]
+                }
+                return cards.handle(name,json,watches:user ? nil : noteOwners,panel:panel,safe:log.safe)
             }
             // A host may claim completion before attempting its first desktop action.
             if !user { expireWatches(clock.now) }
             let result = board.handle(json:json,turn:user ? .user : .hostWake,request:requestNumber,
-                                      unseen:live?.changedSinceShot == true,approval:approvalTurn,words:history.last?.text ?? "")
+                                      unseen:live?.changedSinceShot == true)
             if result["status"] as? String == "ok", let task = result["task"] as? Object {
-                live?.noteProgress()
                 if user { requestTasked = true }
-                named = true
                 currentTask = task["id"] as? String
+                if let currentTask { namedTasks.insert(currentTask) }
                 if let item = board.items.first(where:{ $0.id == currentTask }) {
                     if !user && item.state == .done { waking?.completed = true }
                     recordGoal(item,user:user)
@@ -384,18 +456,23 @@ struct SessionAudio {
         newSpeech = false
         live.onSpokenRequest = { [weak self, weak live] turn, words in
             guard let self, let live, live === tasked else { return }
+            conversation.heard(words,new:turn != heard)
             if turn != heard { addRequest(words,spoken:true); newSpeech = true }
             else if let last = history.lastIndex(where:\.spoken) { history[last].text = words }
             heard = turn
         }
         tasked = live
-        named = false   // A new connection starts with no task named.
+        live.onCard = { [weak self, weak live] call in
+            guard let self, let live, live === tasked else { return }
+            card = newCard(call)
+        }
         live.onInvalidatedReview = { [weak self, weak live] in
             guard let self, let live, live === tasked else { return }
             reviewed = nil
-            if !live.hostTurn { pendingQuestion = live.pendingQuestion }
-            if let goal = reviewedGoal(host:live.hostTurn), let reason = live.invalidReviewMessage {
-                board.reviewedWithheld(goal,keep:false)
+            let ended = card ?? newCard(nil), goal = ended.goal
+            card = nil
+            board.cardStopped(goal,.stopped,request:ended.request)
+            if let goal, let reason = live.invalidReviewMessage {
                 board.invalidateReview(goal,reason:reason)
             }
         }
@@ -405,48 +482,42 @@ struct SessionAudio {
             denialStanding = true
             audio.suppressAfterDenial = true
             reviewed = nil
-            guard let goal = reviewedGoal(host:live.hostTurn) else { return }
-            board.decline(goal,turn:approvalTurn)
-            board.reviewedWithheld(goal,keep:false)   // The held action has its task and its No.
-        }
-        // With several goals in play and none named, a risky action is not shown for review.
-        // A No could not be tied to its goal, and a Yes could not release the right one.
-        live.reviewGate = { [weak self, weak live] in
-            guard let self else { return nil }
-            guard let live, live === tasked else { return "This connection was replaced. Nothing ran." }
-            guard reviewedGoal(host:live.hostTurn) == nil else { return nil }
-            let inPlay = goalsInPlay(host:live.hostTurn)
-            guard inPlay.count > 1 else { return nil }
-            board.withhold(inPlay)
-            log.write("local",["type":"review_withheld","tasks":inPlay])
-            return "Not shown for review and not run: \(inPlay.joined(separator:", ")) are open and this action names none of them. Call tasks with progress for the task it belongs to, or create a task for it, then send the action again. Until then none of these tasks can be marked done."
+            let ended = card ?? newCard(nil), goal = ended.goal
+            card = nil
+            board.cardStopped(goal,expiredReview ? .expired : .stopped,request:ended.request)
+            guard let goal else { return }
+            board.decline(goal,turn:approvalTurn,expired:expiredReview)
         }
         // The goal is fixed when the user says Yes. It counts once the whole approved action ran,
         // on the same connection and in the same request.
         live.onApprovedReview = { [weak self, weak live] in
-            guard let self, let live else { return }
+            guard let self, let live, live === tasked else { return }
+            endDenial(live)
             reviewed = nil
-            guard live === tasked, let id = reviewedGoal(host:live.hostTurn),
-                  let item = board.items.first(where:{ $0.id == id }) else { return }
-            board.reviewedWithheld(id,keep:true)
+            if card == nil { card = newCard(nil) }
+            guard let id = card?.goal ?? board.onlyGoal, let item = board.items.first(where:{ $0.id == id }) else { return }
             reviewed = (id,item.revision,approvalTurn,ObjectIdentifier(live))
         }
         live.onApprovedEffect = { [weak self, weak live] in
-            guard let self, let live, live === tasked, let (goal,revision,turn,peer) = reviewed else { return }
+            guard let self, let live, live === tasked else { return }
+            // Already recorded where the action ran, unless no executor of this Mac was involved.
+            if let card { noteApprovedRun(card) }
+            guard let (goal,revision,turn,peer) = reviewed else { return }
             reviewed = nil
             if turn == approvalTurn, peer == ObjectIdentifier(live) { board.approved(goal,turn:turn,revision:revision) }
         }
         live.onNewRequest = { [weak self, weak live] in
             guard let self, let live, live === tasked else { return }
-            newSpeech = false
-            noteRequest("")
+            noteSpokenRequest()
         }
         // Results queued on this connection with no sign yet that the service has them.
         var unproven = [(effect: String, after: Int)]()
         live.onResultSent = { [weak self] create in
             if let id = self?.lastEffect { unproven.append((id,create)) }
         }
+        let epoch = ledger.epoch
         live.onDelivered = { [weak self] create in
+            self?.ledger.noteReceived(epoch:epoch)
             for item in unproven where item.after < create { self?.ledger.delivered(callID:item.effect) }
             unproven.removeAll { $0.after < create }
         }
@@ -454,6 +525,12 @@ struct SessionAudio {
 
     // What the user says and what the model answers.
     package func attachRequests(_ live: LiveBrain) {
+        if let memory, memory.enabled {
+            let tools = MemoryTools(store: memory, session: sessionID)
+            // A typed request is saved before recall. Read its ID at call time,
+            // since a connection can serve several requests and ongoing goals.
+            live.memory = { [weak self] in tools.handle($0, arguments: $1, excludingTask: self?.taskEntry, record: self?.cardRecord) }
+        }
         live.onRecovery = { [weak self, weak live] status in
             guard let self, let live, self.brain === live else { return }
             onRecovery?(status)
@@ -463,68 +540,122 @@ struct SessionAudio {
         live.onSpeech = { [weak self, weak live] in
             guard let self, let live, self.brain === live else { return }
             if newSpeech || !tasksEnabled {
-                newSpeech = false
-                noteRequest("")
-            }
+                noteSpokenRequest()
+            } else { endDenial(live) }
             onSpeech?()
         }
         guard let onAnswer else { return }
         live.onAnswer = { [weak self, weak live] reply in
-            // In a request with a declined action Tandem reports what it knows: that action did not run.
-            // A declined action and one held back before review are reported in the app's words.
-            let answer = live?.answeredDeclined == true ? (self?.expiredReview == true ? Self.expiredAnswer : LiveBrain.declinedAnswer)
-                : live?.answeredWithheld == true ? (live?.invalidReviewMessage ?? LiveBrain.withheldAnswer) : reply
-            if live?.answeredWithheld == true, live?.pendingQuestion == .intent {
-                self?.clarificationDraft?.shown = true
-            }
+            // The model's own words reach the user, the history and memory. What this Mac knows about an
+            // action that did not run stands beside them, so a wrong claim is visibly contradicted.
+            let record = self?.recordBeside(live)
+            let answer = [reply,record].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:"\n")
             self?.strandedPeers = 0
             // A spoken request has no record yet. Give it one so it can be recalled later.
             if let self, let live, taskEntry == nil, !requestTasked, !live.hostTurn, !live.currentRequest.isEmpty {
-                beginEntry(live.currentRequest)
+                // Preserve the answer in the session, but never invent a
+                // completed task from a reply with two possible owners.
+                if live.ambiguousHandoffAnswer {
+                    log.write("local",["type":"ambiguous_memory_skipped"])
+                } else {
+                    // After a tool, the desktop context may still contain
+                    // the typed request. Use the new turn's own words.
+                    let replacement = speechReplacingTyped == requestNumber ? history.last?.text : nil
+                    beginEntry(replacement ?? live.currentRequest)
+                }
             }
-            self?.settleEntry(answer:answer,refused:live?.refusedCurrent == true || live?.answeredWithheld == true)
+            // A request that is asked about once more keeps its entry open for that reply.
+            if live?.reminding != true { self?.settleEntry(answer:reply,refused:live?.refusedCurrent == true || live?.answeredWithheld == true) }
+            if let self { factsRequest = min(factsRequest,requestNumber) }
             self?.onTitle?(self?.title)
             self?.log.write("local", ["type":"answer","text":answer])
+            self?.conversation.assistant(reply)
+            if let record { self?.conversation.event(record) }
             onAnswer(answer)
         }
     }
 
-    // Before any batch reaches the Mac: an action that may already have happened
-    // before a lost connection is held back once, so the model looks first.
-    package func guardEffect(_ act: Act, approved: Bool) -> BatchResult? {
-        func held(_ note: String) -> BatchResult {
-            BatchResult(Array(repeating:.skipped,count:max(1,act.commands.count)),note:note)
+    // Records a batch just before it reaches the Mac. It returns nil: nothing here refuses one.
+    @discardableResult package func guardEffect(_ act: Act, approved: Bool) -> BatchResult? {
+        effectCall = brain?.executingCall
+        let goesOn = approved && effectCall != nil && ranFirst?.call == effectCall && lastEffect != nil
+        if !goesOn {
+            effects += 1
+            lastEffect = "e\(effects)"
         }
-        // A refusal is a result too, so its receipt is proved the same way.
-        effects += 1
-        lastEffect = "e\(effects)"
-        // A check can outlast its watch. Nothing it asks for runs after the user's time limit,
-        // unless the user just approved that single goal. An unscoped action from a
-        // mixed check must wait for a fresh check of the remaining goals.
-        if brain?.hostTurn == true, !approved || reviewSource == "countdown" || board.checkingSeveral {
-            expireWatches(clock.now)
-            if let note = board.checkRefusal() {
-                log.write("local",["type":"effect_held","reason":"watch_over"])
-                return held(note)
-            }
+        effectAct = act
+        effectCard = approved ? card : nil
+        effectHidden = secureInput()
+        effectPosts = executor.postedCount
+        conversation.started(effectCall,hidden:effectHidden)
+        if goesOn { ledger.resume(callID:lastEffect!) }
+        else { ledger.begin(callID:lastEffect!,act:act,task:title,needsApproval:approved,hidden:effectHidden) }
+        // Recorded before the press, so a lost connection cannot lose it.
+        if !approved { pendingSubmission = nil }
+        if var sent = pendingSubmission {
+            sent.effect = lastEffect!
+            posted.append(sent)
+            if posted.count > 64 { posted.removeFirst() }
         }
-        switch ledger.check(act:act,callID:lastEffect!) {
-        case .allow: break
-        case .refuse(let note):
-            log.write("local",["type":"effect_held","reason":"uncertain"])
-            return held(note)
-        case .requireApproval(let note):
-            guard approved else {
-                log.write("local",["type":"effect_held","reason":"approval"])
-                return held(note)
-            }
-            ledger.approved(act:act)
-        }
-        ledger.begin(callID:lastEffect!,act:act,task:title,needsApproval:approved)
         return nil
     }
+    // The text of the call follows here, once it is known that no password field had the keyboard.
+    private func logExecution(_ result: BatchResult, hidden: Bool) {
+        guard let act = effectAct else { return }
+        effectAct = nil
+        var row: Object = ["type":"execution","frame_id":act.frame_id,"statuses":result.results.map(\.status)]
+        row["call_id"] = effectCall
+        if !hidden {
+            let typed = act.commands.compactMap { if case .type(let text)? = $0 { text } else { nil } }
+            if !typed.isEmpty { row["typed"] = typed }
+            row["send_body"] = act.send?.body
+        }
+        log.write("local",row)
+    }
     package func effectFinished(_ result: BatchResult) {
-        if let id = lastEffect { ledger.finish(callID:id,result:result) }
+        let hidden = effectHidden || secureInput() || result.note?.contains(InputFailure.protectedField.description) == true
+        let done = result.results.prefix { $0 == .ok }.count, count = result.results.count
+        let act = effectAct, pressed = result.pressRan, slept = executor.sleptBeforePress
+        if let cardEnd, requestNumber > cardEnd.request, let act,
+           zip(act.commands,result.results).contains(where:{ command,row in
+               if case .wait? = command { return false }
+               return row == .ok
+           }) { workedSince = true }
+        let end: TaskBoard.Stopped.End? = pressed ? nil : result.skippedWithoutInput || slept ? .notRun : .cutOff
+        // Recorded for the task of its own card, also when the connection was replaced meanwhile.
+        if let ran = effectCard {
+            effectCard = nil
+            if end == nil { noteApprovedRun(ran) }
+            else if let end { board.cardStopped(ran.goal,end,request:ran.request) }
+        }
+        let before = unrun(result.ranBefore)
+        ranFirst = done > 0 && result.results.contains(.confirm) ? (effectCall,done) : nil
+        logExecution(result,hidden:hidden || effectCall == nil)
+        conversation.ran(effectCall,result.results.map(\.status),posted:result.posted_characters,hidden:hidden)
+        if executor.postedCount == effectPosts, (result.posted_characters ?? 0) == 0,
+           result.results.allSatisfy({ $0 == .stale || $0 == .skipped || $0 == .invalid }) { conversation.didNothing(effectCall) }
+        if let id = lastEffect { ledger.finish(callID:id,result:result,hidden:hidden) }
+        if let card = approvedCard {
+            approvedCard = nil
+            let ran = end != .notRun
+            recordOutcome("a card was shown and \(card.end). " + (slept
+                ? "The Mac went to sleep before the press. The press did not run, \(result.posted_characters ?? 0) characters posted."
+                : result.clickOnly ? "The click ran. The Return behind it did not run. No send is recorded."
+                : ran
+                ? (done == count ? "The action ran: " : pressed ? "The press ran and the commands after it did not: " : "The action ended early and its outcome is unknown: ") + "\(done) of \(count) command\(count == 1 ? "" : "s") succeeded" + (result.posted_characters.map { $0 > 0 ? ", \($0) characters posted" : "" } ?? "") + "."
+                : before),end,card:card.card,host:card.host,turn:card.turn)
+        }
+        // Without a press nothing was sent, whatever ran before it.
+        if pendingSubmission != nil {
+            if slept || result.press == nil { posted.removeLast() }
+            else if pressed, let index = posted.indices.last {
+                // With another press left out behind it, only a button known to send makes this one the send.
+                let unsure = act.flatMap(result.leftOut) != nil && posted[index].button != result.press
+                posted[index].uncertain = unsure || ledger.entries.last { $0.callID == lastEffect }?.state == .uncertain
+                posted[index].answers = answers
+            }
+        }
+        pendingSubmission = nil
     }
 
     private func expireWatches(_ now: ContinuousClock.Instant) {
@@ -536,11 +667,12 @@ struct SessionAudio {
     }
     // A check is over. If the user, a new request or a lost connection cut it short, its
     // watches are still owed one. Call this before the brain drops the turn.
-    private func finishCheck() {
+    private func finishCheck(userArrived: Bool = false) {
         guard let check = waking else { return }
         waking = nil
         // The board tracks task progress per watch. Repeating wait is not progress.
-        board.wakeEnded(progressed:brain.map { $0.acts > check.acts } ?? false,cutOff:!check.sent || brain?.idle != true)
+        board.wakeEnded(progressed:brain.map { $0.acts > check.acts } ?? false,
+                        cutOff:!check.sent || brain?.idle != true,preempted:userArrived && !check.sent)
     }
 
     // Poll screen changes more often only during active watches. This keeps
@@ -562,7 +694,7 @@ struct SessionAudio {
         }
         guard let brain, !paused, !audio.confirming else { return }
         // No connection: keep the change for the next one instead of spending it on a dead link.
-        guard !reconnecting, brain.idle else { return }
+        guard !reconnecting, brain.canWake else { return }
         finishCheck()
         expireWatches(now)
         guard !editingRequest() else { return }
@@ -571,13 +703,16 @@ struct SessionAudio {
         guard !checks.isEmpty else { return }
         board.wakeStarted(checks.map(\.id))
         currentTask = checks.first?.id
-        named = checks.count == 1
+        namedTasks = checks.count == 1 ? [checks[0].id] : []
         onTitle?(title)
         waking = (brain.acts,false,false)
         log.write("local",["type":"watch_wake","tasks":checks.map(\.id)])
         do {
             let revisions = Dictionary(uniqueKeysWithValues:checks.map { ($0.id,$0.revision) })
-            if try await brain.wake(board.wakeNote(for:checks),revisions:revisions) { waking?.sent = true }
+            if try await brain.wake(board.wakeNote(for:checks),revisions:revisions) {
+                waking?.sent = true
+                conversation.event("The app started a check of watched tasks: " + checks.map(\.id).joined(separator:", ") + ".")
+            }
             else { finishCheck() }
         } catch {
             finishCheck()   // No check went out. The board spaces the next try.
@@ -611,42 +746,49 @@ struct SessionAudio {
 
     // After a reconnect: what must survive the old connection.
     package func restore(_ live: LiveBrain) {
-        clarificationDraft = nil
-        unreadEdit = nil
         if denialStanding { live.carryRefusal() }
-        if let pendingQuestion { live.carryQuestion(pendingQuestion) }
         live.carry(carried)
-        if paused { live.startPaused(onlyWatching ? "" : (carried.last ?? requests.last ?? "")) }
+        // A quiet reassessment after takeover still belongs to the same
+        // request, even if a network loss replaced its connection. Carry
+        // accounting separately from permission to resume automatically.
+        if continueAfterSwap || (paused && !onlyWatching), carried.isEmpty, let latest {
+            live.inheritCallBudget(from:latest)
+        }
+        if paused { live.startPaused(onlyWatching ? "" : (carried.last ?? requests.last ?? ""),open:openAtLoss) }
+        if let latest { live.inheritReviewed(from:latest); live.inheritRequest(from:latest) }
+        if openAtLoss, carried.isEmpty, let latest { live.inheritResent(from:latest) }
         latest = live
     }
     // The newest connection's brain, kept through a gap for the requests it never sent.
     private var latest: LiveBrain?
     private var carried = [String]()
-    // Sent requests only. The unsent ones go to the new connection as requests, so the history
-    // must not present them as something the old one had.
-    private var sentRequests: [String] {
-        var sent = history, end = sent.count
-        for index in sent.indices where cancelledSends.contains(requestNumber - history.count + index + 1) {
-            sent[index].text += "\n[Mac result: the message send for this request was cancelled before dispatch. Do not retry.]"
-        }
-        for request in carried.reversed() {
-            // Only typed requests are carried. Speech heard since then is history.
-            guard let last = sent[..<end].lastIndex(where:{ !$0.spoken }), sent[last].text == request else { continue }
-            sent.remove(at:last)
-            end = last
-        }
-        return sent.map(\.text)
-    }
+    private var pendingSpeech = ""
+    private var openAtLoss = false      // The newest request had no answer when the connection ended.
     private func sendCarried() {
-        let resume = continueAfterSwap && carried.isEmpty && !denialStanding && pendingQuestion == nil
+        if !pendingSpeech.isEmpty {
+            defer { pendingSpeech = "" }
+            // Muting or a touch during the gap takes back nothing that was said.
+            if stopped == nil, carried.isEmpty {
+                latest?.restoreSpeech(pendingSpeech)
+                continueAfterSwap = false
+                return
+            }
+        }
+        let resume = continueAfterSwap && carried.isEmpty && !denialStanding
         continueAfterSwap = false
         guard !paused, stopped == nil, resume || !carried.isEmpty, let live = latest else { return }
+        if resume {
+            live.stillOwed()     // Also if this connection ends before the question goes out.
+            // At once, so that a watch check already queued finds the request open.
+            do { try live.continueWork() }
+            catch { if brain === live { stop("Couldn’t submit the request",failure:error) } }
+            return
+        }
         let arrival = ticket
         Task { [weak self] in
             do {
                 guard let self, self.latest === live, self.stopped == nil, !self.paused, self.ticket == arrival else { return }
-                if resume { try live.continueWork() }
-                else { try await live.sendCarried() }
+                try await live.sendCarried()
             }
             catch {
                 // A takeover, a newer request or another drop keeps them for the next turn.
@@ -752,8 +894,10 @@ struct SessionAudio {
                     log.write("local",["type":"history_renewal","remote":exhausted,
                                        "items":latest?.history.items ?? 0,"bytes":latest?.history.bytes ?? 0,
                                        "image_bytes":latest?.history.imageBytes ?? 0])
-                    if !reconnecting { continueAfterSwap = latest?.needsContinuation == true }
                 }
+                // A request without its answer goes on with one question to the model, however the
+                // connection ended. Nothing is replayed.
+                if !reconnecting { continueAfterSwap = latest?.needsContinuation == true; openAtLoss = latest?.requestOpen == true }
                 // A full history is a healthy transport with no space left.
                 // Start its replacement immediately. A failing replacement
                 // still follows the normal retry schedule.
@@ -770,8 +914,10 @@ struct SessionAudio {
                 audio.confirming = false
                 // A check cut short by the loss is owed again. It is not a request.
                 if !reconnecting { restedAtLoss = !approvalOpen && (latest?.settled == true || latest?.checkingOnly == true || waking != nil) }
+                if !reconnecting { pendingSpeech = latest?.unservedSpeech ?? "" }
                 finishCheck()
                 if touched { pauseInGap() } else if !paused { ticket = executor.generation }
+                doubtUnseenSends()
                 ledger.connectionLost()
                 gaps.lost()
                 onGap?(true)
@@ -794,17 +940,13 @@ struct SessionAudio {
                 absorbInput()
                 if let stopped { return stopped }
                 carried = latest?.unsentRequests ?? []
-                seed = Seed.build(SeedInput(openTasks:board.seed(limitCharacters:6000),requests:sentRequests,
-                                            uncertain:ledger.uncertainNote(),approvalWasOpen:approvalOpen))
-                if let pendingQuestion {
-                    seed?.append("Waiting for a fresh instruction. Leave the draft untouched. " + pendingQuestion.message)
-                }
-                if denialStanding {
-                    seed?.append("Before the connection ended the user declined an action. It stays declined. Do not try it again or reach the same effect another way unless the user asks again.")
-                }
-                if paused {
-                    seed?.append("The user is using the Mac. Wait. The app will send a fresh screenshot when their hands are still.")
-                }
+                let state = paused ? ["The user is using the Mac. A fresh screenshot follows when their hands are still."] : []
+                let told = conversation.lines(unsent:carried,secure:secureInput())
+                seed = Seed.build(SeedInput(openTasks:board.open.isEmpty ? "" : board.seed(limitCharacters:.max),
+                                            conversation:told,
+                                            uncertain:ledger.uncertainNote(secure:secureInput()),cardWasOpen:approvalOpen,
+                                            outcome:told.last(where:\.request).map { conversation.outcomeInShort(of:$0.text,open:openAtLoss) } ?? "",state:state))
+                conversation.event("The service connection ended and was replaced.")
             }
         }
     }
@@ -819,61 +961,79 @@ struct SessionAudio {
         taskEntry = nil
         try? memory?.forget(id)
     }
-    // The one memory entry of each goal on the task list, and the goal it was last given. It is on
+    // The one memory entry of each goal on the task list. It is on
     // disk while the goal is open, so a crash leaves it for closeAbandoned. Entries are only ever
     // written from here, never read back into the list. An id stays here after the user forgets the
     // entry, so later changes find nothing to update and never write it again.
-    private var goalEntries = [String:(id: String,goal: String)]()
+    private var goalEntries = [String:String]()
+    // The press of an approved action ran. Goals closed before it on the assistant's word keep that word,
+    // and their record says that an action ran afterwards.
+    private func noteApprovedRun(_ ran: Card) {
+        card = nil
+        for id in board.approvedRan(ran.goal,revision:ran.revision,request:ran.request) {
+            if let entry = goalEntries[id], let fact = board.unconfirmed(id) { memory?.update(entry,record:fact) }
+        }
+        // An open goal has a run now, so the record of an earlier card no longer stands beside its progress.
+        for item in board.open where goalEntries[item.id] != nil { recordGoal(item,user:false) }
+    }
     private func recordGoal(_ item: TaskBoard.Item, user: Bool) {
         if goalEntries[item.id] != nil {
             if user && item.state.isOpen { dropEntry() }   // The request was about a goal that has its own entry.
         } else if user, let id = taskEntry {
             taskEntry = nil   // The request became this goal. Its entry carries on.
-            goalEntries[item.id] = (id,"")
+            goalEntries[item.id] = id
         } else if item.state != .cancelled, let id = memory?.begin(item.goal,session:sessionID) {
-            goalEntries[item.id] = (id,item.goal)
+            goalEntries[item.id] = id
         }
         guard let entry = goalEntries[item.id] else { return }   // Off, refused or not saved. The next change tries again.
-        if entry.goal != item.goal {
-            do {
-                try memory?.retitle(entry.id,item.goal)
-                goalEntries[item.id]?.goal = item.goal
-            } catch MemoryError.sensitive {
-                // The new goal cannot be kept, and the old words no longer describe it.
-                if let memory, (try? memory.forget(entry.id)) != nil { goalEntries[item.id] = nil }
-                return
-            } catch {}   // Off, forgotten or not saved. The session goes on.
-        }
+        do {
+            try memory?.track(entry,goal:item.goal,sendTo:item.sendTo,progress:item.progress ?? item.earlierProgress,
+                      beforeChange:item.progress == nil,
+                      condition:(item.watch ?? item.earlierWatch)?.condition,
+                      remaining:(item.watch ?? item.earlierWatch)?.deadline.map { ($0 - clock.now) / .seconds(1) },
+                      watchBeforeChange:item.shownEarlierWatch != nil,record:board.unconfirmed(item.id))
+        } catch MemoryError.sensitive {
+            // The new goal cannot be kept, and the old words no longer describe it.
+            if let memory, (try? memory.forget(entry)) != nil { goalEntries[item.id] = nil }
+            return
+        } catch {}   // Off, forgotten or not saved. The session goes on.
         // Only a task the model marked done, with its checked result, is remembered as finished.
-        if item.state == .done { memory?.finish(entry.id,reason:.success,summary:item.result) }
-        if item.state == .cancelled { memory?.finish(entry.id,reason:.cancelled) }
+        if item.state == .done { memory?.finish(entry,reason:.success,summary:item.result,unverified:board.unconfirmed(item.id)) }
+        if item.state == .cancelled { memory?.finish(entry,reason:.cancelled) }
     }
     // What memory keeps when the model answers. An answer is not always a finished task:
-    // a request can be waiting on a watch, declined, or stopped for lack of progress.
+    // a request can be waiting on a watch, or declined.
+    // After a card that did not run, the answer is the assistant's report and no more.
     package func settleEntry(answer: String, refused: Bool) {
         if tasksEnabled && requestTasked { dropEntry() }   // The task list records each goal on its own.
-        else if refused || answer == LiveBrain.stalledAnswer { endEntry(.paused,summary:answer) }
+        // Words said over a card are a request of their own. One that did nothing on the Mac can only report about
+        // that card, so its answer is not confirmed. One that did keeps its own end, with the fact beside it.
+        else if refused || cardEnd != nil && !(workedSince && cardEnd?.request != requestNumber) {
+            endEntry(.paused,summary:answer,unverified:TaskBoard.Stopped(cardEnd?.end ?? (expiredReview ? .expired : .stopped)).fact(.init(own:ranBefore)))
+        }
+        else if cardEnd != nil, let cardRecord { endEntry(.success,summary:answer + " " + cardRecord) }
         else { endEntry(.success,summary:answer) }
     }
-    private func beginEntry(_ request: String) {
+    private func clearBoardRequest() {
         if tasksEnabled && requestTasked { dropEntry() }
         requestTasked = false
+    }
+    private func beginEntry(_ request: String) {
+        clearBoardRequest()
         endEntry(.paused)
         guard !request.isEmpty else { return }
         taskEntry = memory?.begin(request, session: sessionID)
     }
-    private func endEntry(_ reason: TaskEntry.Reason, summary: String? = nil) {
+    private func endEntry(_ reason: TaskEntry.Reason, summary: String? = nil, unverified: String? = nil) {
         guard let id = taskEntry else { return }
         taskEntry = nil
-        memory?.finish(id, reason: reason, summary: summary)
+        memory?.finish(id, reason: reason, summary: summary, unverified: unverified)
     }
 
     // The user's Stop for the current task. The conversation, microphone
     // setting and screen share stay as they are. False if nothing could be stopped.
     @discardableResult public func stopTask(control: StopControl) -> Bool {
         guard stopped == nil, let brain else { return false }
-        clarificationDraft = nil
-        unreadEdit = nil
         do { try brain.stopTask() }
         catch { stop("Couldn’t stop the task", control: control); return false }
         log.write("local", ["type":"task_stopped", "control":control.rawValue, "posts":executor.postedCount,
@@ -921,6 +1081,28 @@ struct SessionAudio {
     let capture = Capture()
     #if DEBUG
     package func restrictCaptureToReceiver(_ pid: pid_t) { capture.receiverPID = pid }
+    // MARK: Confined rehearsal. Every member below can only withhold an image or an action.
+    package func confine(_ confinement: Confinement) {
+        capture.confinement = confinement
+        executor.confine(confinement)
+        log.write("local",confinement.summary)
+    }
+    // Stop before the bridge reads controls or text in an app outside the rehearsal. An approved
+    // act goes on to the bridge, which owns that approval and refuses a changed front app itself.
+    func confinedRefusal(_ act: Act, approved: Bool) -> BatchResult? {
+        guard let refusal = executor.confinement?.blocked(act.commands,approved:approved) else { return nil }
+        log.write("local",["type":"confined_refusal","reason":refusal.description])
+        return BatchResult([.failed] + Array(repeating:.skipped,count:max(0,act.commands.count - 1)),note:refusal.description)
+    }
+    /// Set only for a confined rehearsal: one metered connection, and a microphone only if its list asks for voice.
+    package var meter: RehearsalMeter?
+    /// Without the synthetic device WebRTC opens the real microphone.
+    package func checkMicrophone(_ device: WaveDevice?) throws {
+        guard device != nil || meter?.voice != false else { throw SessionIssue.microphonePermission }
+    }
+    package var renews: Bool { onAnswer != nil && meter == nil }
+    #else
+    private var renews: Bool { onAnswer != nil }
     #endif
 
     func refreshAfterTakeover() async throws {
@@ -947,6 +1129,7 @@ struct SessionAudio {
         }
         guard let sample else {
             try await refreshAfterTakeover()
+            try await capture.catchUp()
             return try await capture.watch(milliseconds,region:region,prior:image,since:start,clock:clock,proceed:proceed)
         }
         return try await Capture.watch(milliseconds,prior:image,since:start,clock:clock,proceed:proceed,sample:sample)
@@ -957,21 +1140,69 @@ struct SessionAudio {
     func remember(_ id: String, _ pixels: [UInt32]?) {
         shown = pixels.map { (id,$0,boundary?.region,ticket,executor.lastInputTime) }
     }
+    // A picture from before the Mac slept is out of date, like one from before Tandem's own input.
+    package func macIsAwake() { capture.inputEnded() }
+    // The capture side of a connection.
+    func attachCapture(_ live: LiveBrain) {
+        live.afterAction = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await settled(ordinary:true)
+        }
+        live.catchUp = { [weak self] in try await self?.capture.catchUp() }
+        live.missingPicture = { [weak self] in self?.capture.missing($0) }
+    }
+    func settled(ordinary: Bool) async throws -> Bool {
+        let arrival = ticket
+        let stable = if ordinary { try await capture.afterAction(region:boundary?.region) }
+                     else { try await capture.settle(region:boundary?.region) }
+        try checkInput()
+        guard arrival == ticket else { throw InputFailure.interrupted }
+        try await refreshAfterTakeover()
+        if !ordinary { try await capture.catchUp() }
+        try checkInput()
+        guard arrival == ticket else { throw InputFailure.interrupted }
+        return stable
+    }
+    func picture(_ bridge: ToolBridge) throws -> LiveBrain.Snapshot {
+        let (record, jpeg, hash) = try capture.shot(bridge: bridge, region: boundary?.region)
+        remember(record.id, capture.reference)
+        try onScreenshot?(record.id, jpeg)
+        let m = record.mapping
+        return (Frame(id: record.id, bounds: CGRect(x: m.display.x, y: m.display.y,
+                width: m.display.widthPt, height: m.display.heightPt), width: m.shotW, height: m.shotH, note: capture.note), jpeg, hash)
+    }
+    func run(_ act: Act, approved: Bool, bridge: ToolBridge) async -> BatchResult {
+        guardEffect(act,approved:approved)
+        let posts = executor.postedCount
+        let result = await bridge.run(act, ticket: ticket, confirmed: approved)
+        let opened = zip(act.commands,result.results).contains { command, row in
+            if case .openApp? = command { return row == .ok }
+            return false
+        }
+        if opened || executor.postedCount != posts { capture.inputEnded() }
+        effectFinished(result)
+        return result
+    }
     func enableObservation(_ live: LiveBrain) {
         guard settings.observeChange else { return }
-        live.observe = { [unowned self] in try await observe($0,prior:$1) }
+        // A connection's own timers are cancelled at its end and can still finish one step after it.
+        // They end as cancelled if the session is gone by then, and keep it until they return if it is not.
+        live.observe = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await observe($0,prior:$1)
+        }
     }
     var configuration: Object {
         var settings = settings
         if let memory, memory.enabled {
-            // Pick up anything the user edited or removed in the file by hand.
-            _ = try? memory.reload()
+            // A failed refresh must not reintroduce a previously cached note.
             settings.memory = true
-            settings.memoryBriefing = memory.briefing(includeTasks:false)
+            settings.memoryBriefing = (try? memory.refreshForReading()) == nil ? nil : memory.briefing(includeTasks:false)
         }
         if tasksEnabled {
             settings.extraTools = [TaskBoard.tool]
-            if showText != nil { settings.extraTools.append(Self.displayTool) }
+            if scratchpad != nil || showText != nil { settings.extraTools.append(Scratchpad.showTool) }
+            if scratchpad != nil || pinnedText != nil { settings.extraTools.append(Scratchpad.controlTool) }
         }
         return Prompt.config(context: boundary?.context ?? "", settings: settings)
     }
@@ -1019,16 +1250,17 @@ struct SessionAudio {
             gaps.stopped()
             wakeTask?.cancel()
             // Other open goals are remembered as unfinished. Nothing resumes them without the user.
-            let waits = Dictionary(uniqueKeysWithValues:board.open.compactMap { item in item.watch.map { (item.id,$0.condition) } })
             for item in board.open { recordGoal(item,user:false) }
             // A goal that closed while memory was off or could not save still gets its real reason.
             for item in board.items where !item.state.isOpen {
-                if let id = goalEntries[item.id]?.id { memory?.finish(id,reason:item.state == .done ? .success : .cancelled) }
+                if let id = goalEntries[item.id] {
+                    let fact = item.state == .done ? board.unconfirmed(item.id) : nil
+                    memory?.finish(id,reason:item.state == .done ? .success : .cancelled,summary:fact == nil ? nil : item.result,unverified:fact)
+                }
             }
             for item in board.endAll(reason:reason) {
-                guard let id = goalEntries[item.id]?.id else { continue }
-                memory?.finish(id,reason:control == .quit ? .appQuit : .paused,
-                               summary:item.progress ?? waits[item.id].map { "Was waiting for: " + $0 })
+                guard let id = goalEntries[item.id] else { continue }
+                memory?.finish(id,reason:control == .quit ? .appQuit : .paused)
             }
         }
         executor.stop(reason)
@@ -1044,27 +1276,10 @@ struct SessionAudio {
     func enableTakeover(_ live: LiveBrain, bridge: ToolBridge) {
         brain = live
         latest = live
-        bridge.holdDraftEdit = { [weak self, weak live] name,text,intent in
-            guard let self, let live, !abandoned.isEmpty else { return false }
-            let recipient = name.lowercased()
-            guard abandoned.values.contains(recipient) else { return false }
-            let words = (currentRequest.isEmpty ? history.last?.text ?? "" : currentRequest)
-                .trimmingCharacters(in:.whitespacesAndNewlines)
-            // An observation cannot select, erase or restore the abandoned draft.
-            if !denialStanding, !live.hostTurn, let intent, intent.authority == .ordinary, intent.kind == .edit || intent.kind == .message,
-               let body = intent.body,
-               RoutineSend.addressed(intent,request:words,message:.init(destination:name,text:text ?? body),
-                                     spoken:history.last?.spoken == true,
-                                     sameWindow:requestWindow != nil && requestWindow == activeWindow()) {
-                return false
-            }
-            log.write("local",["type":"cancelled_draft_held"])
-            return true
-        }
         invalidateFrames = { bridge.requireNewFrame() }
         live.onApprovedBatchEnd = { [weak self, weak live] in
+            self?.dropApprovedCard()
             guard let self, live === brain else { return }
-            finishSubmission()
             onApprovedBatchEnd?()
         }
         live.postingCounts = { [weak self] in (self?.executor.postedCharacters ?? 0,self?.executor.postedCount ?? 0) }
@@ -1074,17 +1289,17 @@ struct SessionAudio {
             responseInFlight = active
             onResponseActivity?(active)
         }
-        live.onSpeechInterruption = { [weak self] in
-            guard let self, stopped == nil, audio.input else { return false }
-            finishCheck()
+        // The model called stop. Its request goes on, so only the input and the card end.
+        live.onModelStop = { [weak self] in
+            guard let self, stopped == nil else { return }
             revokeWork()
-            onSpeechStandby?()
-            log.write("local",["type":"speech_interruption","posts":executor.postedCount,"held":executor.heldCount])
-            return true
+            stoppedByModel = asking != nil
+            asking?.cancel()
+            log.write("local",["type":"model_stop","card":asking != nil,"posts":executor.postedCount,"held":executor.heldCount])
+            if !paused { onRequestStop?() }
         }
         live.onRequestStop = { [weak self] in
             guard let self, stopped == nil else { return }
-            unreadEdit = nil
             revokeWork()
             paused = false
             audio.confirming = false
@@ -1095,6 +1310,8 @@ struct SessionAudio {
         }
     }
 
+    private var asking: Task<Bool,Never>?      // The open card.
+    private var stoppedByModel = false
     private func revokeWork() {
         executor.cancelBatch()
         releasedAt = mach_absolute_time()
@@ -1120,8 +1337,6 @@ struct SessionAudio {
         }
         guard !paused else { throw InputFailure.interrupted }
         if executor.generation != ticket {
-            clarificationDraft = nil
-            unreadEdit = nil
             defer { firstInput = nil }
             // A replacement connection is still starting and cannot be paused the usual way yet.
             // It counts as input during the gap: the new connection starts paused and nothing ends.
@@ -1169,7 +1384,7 @@ struct SessionAudio {
     }
 
     package func review(_ pending: String, bridge: ToolBridge, denyRisky: Bool,
-                        confirm: (String) async -> Bool) async -> ToolBridge.Review {
+                        confirm: @escaping (String) async -> Bool) async -> ToolBridge.Review {
         guard !denyRisky, (try? checkInput()) != nil else { return .declined }
         let arrival = ticket
         executor.awaitingDecision = true
@@ -1177,230 +1392,114 @@ struct SessionAudio {
         expiredReview = false
         defer { executor.awaitingDecision = false }
         var outcome: ToolBridge.Review
-        var windowChanged = false
         func interrupted() -> Bool {
             stopped != nil || arrival != ticket || Task.isCancelled || (try? checkInput()) == nil
         }
         if describeConfirmation, let act = try? JSONDecoder().decode(Act.self, from: Data(pending.utf8)) {
             let checking = brain?.hostTurn == true
-            let original = checking ? watchRequest : nil
-            // Only use the open task for duplicate suppression. A question
-            // about a watch cannot inherit that watch's permission to send.
-            let goal = reviewedGoal(host:checking)
-            let linked = board.open.first { $0.id == goal }
-            let origin = linked?.request ?? (board.open.count == 1 ? board.open.first?.request : nil)
-            let words = currentRequest.isEmpty ? (history.last?.text ?? "") : currentRequest
-            let spoken = history.last?.spoken == true
-            let routine = act.review != .explicit
-                && tasksEnabled && brain != nil && !denialStanding
-                && (!checking || original != nil)
-                && !self.ledger.blocksTimedSend && self.approvalTurn > 0
             let intent = act.send
-            let turn = approvalTurn
-            let request = requestNumber
-            let prior = clarificationDraft
-            if !checking { clarificationDraft = nil }
-            var candidate: ToolBridge.Message?
-            var clarification: ToolBridge.Review.Change?
-            var duplicate = false, unavailable = false
-            let resume = !checking && spoken && unreadEdit?.request == request - 1
-                && unreadEdit?.task == goal && unreadEdit?.revision == linked?.revision ? unreadEdit : nil
-            let expected = expectedAssistantDraft ?? resume?.text
-            let editor = expectedEditor ?? resume?.editor
-            if resume == nil { unreadEdit = nil }
-            outcome = await bridge.review(act,inspectMessage:true,expectedText:expected) { label,observed in
+            let turn = approvalTurn, request = requestNumber
+            var candidate: Posted?
+            var refusal: ToolBridge.Review.Change?
+            var submission = false, shown = false
+            brain?.reviewFact = nil
+            outcome = await bridge.review(act,inspectMessage:true) { label,observed in
                 guard arrival == self.ticket, (try? self.checkInput()) != nil else { return false }
-                if let observed, observed == self.unavailableDraft {
-                    unavailable = true
+                // macOS asks for the user's own hand here. A malformed call names no action.
+                guard !bridge.reviewSecurityApproval, act.review != .invalid else {
+                    refusal = .authority
+                    self.log.write("local",["type":"timer_refused","security":bridge.reviewSecurityApproval,"invalid":act.review == .invalid])
                     return false
                 }
-                let window = self.requestWindow
-                let currentWindow = self.activeWindow()
-                let sameWindow = !checking && window != nil && window == currentWindow
-                if let observed, observed.assistant, let origin,
-                   self.updates.contains(Update(origin,observed)),
-                   checking || intent?.kind != .repeatSend || intent?.recipient != observed.destination
-                    || !RoutineSend.mentions(observed.destination,in:words) {
-                    duplicate = true
-                    return false
+                // An action the model declares a payment or a deletion needs a Yes. Everything else counts down.
+                let timed = act.review != .explicit
+                // An outward press with a message declared beside it shows that message, whatever its kind is called.
+                submission = bridge.isSubmission(act) || (timed && act.effect == .external && intent != nil && act.isSingleActivation)
+                // One act can also click into the field, type and send. A press that has its card for the button's name
+                // counts like a declared one.
+                let presses = act.commands.contains { switch $0 { case .click?, .key?: true; default: false } }
+                let button = bridge.sendingButton
+                // So does a Return behind the text or the click into its field, in an act the model called external. A
+                // search is none of that, and a click that was the press itself leaves no Return.
+                let written = act.commands.drop { switch $0 { case .type?, .click?: false; default: true } }
+                    .contains { if case .key(let keys)? = $0 { ["return","enter"].contains(keys.last) } else { false } }
+                let sends = submission || timed && presses && (act.declaresSubmission || button != nil
+                    || act.effect == .external && (intent != nil || written))
+                var details = label
+                if sends {
+                    // The card shows what this Mac reads. The proposal fills in what it cannot read.
+                    let files = observed?.attachments ?? bridge.reviewFiles
+                    let read = bridge.reviewShownRecipient ?? bridge.reviewObservedRecipient
+                        ?? observed.flatMap { RoutineSend.conflicts($0,with:intent?.recipient ?? "") ? $0.destination : nil }
+                    let proposed = intent.flatMap { $0.recipient.isEmpty ? nil : $0.recipient }
+                    let message = ToolBridge.Message(destination:read ?? proposed ?? observed?.destination ?? "",
+                        text:observed?.text ?? intent?.body ?? "",assistant:observed?.assistant ?? (intent?.kind == .assistant),
+                        editor:observed?.editor,attachments:files.isEmpty ? self.selectedFile.map { [$0] } ?? [] : files)
+                    var sending = Posted(message,files:bridge.reviewFileNames,at:Date(),
+                        read:(read ?? observed.flatMap { $0.destinationReliable ? $0.destination : nil } ?? "",observed?.text ?? ""),
+                        said:(intent?.recipient ?? "",intent?.body ?? ""))
+                    sending.button = button
+                    // A button that deletes or pays sends no message, unless the model declared one.
+                    let counts = intent != nil || !bridge.reviewDeletesOrPays
+                    if counts { candidate = sending }
+                    if submission {
+                        details = RoutineSend.summary(destination:message.destination,text:message.text,control:label,
+                                                      field:bridge.reviewFieldLabel,files:message.attachments)
+                    }
+                    // Both can be true: one send of this message is confirmed, and another that could be the same is not.
+                    // The newest send of this message speaks for the earlier ones to the same recipient.
+                    let like = counts ? self.posted.last { $0.like(message,files:bridge.reviewFileNames) } : nil
+                    let unsure = !counts || like?.uncertain == true ? nil : self.posted.last {
+                        $0.uncertain && !$0.differs(from:sending)
+                            && !($0.like(message,files:bridge.reviewFileNames) && $0.destination == like?.destination)
+                    }
+                    let warning = [unsure?.doubt,like?.fact].compactMap { $0 }.joined(separator:"\n")
+                    if !warning.isEmpty { details = warning + "\n" + details }
+                    if submission || !warning.isEmpty { self.brain?.reviewFact = submission ? details : warning }
                 }
-                if let observed, self.attempted.contains(where: {
-                    $0.destination == observed.destination && $0.payload == observed.payload && $0.assistant == observed.assistant
-                }) {
-                    duplicate = true
-                    return false
-                }
-                if let observed, observed.assistant, let expected {
-                    if observed.editor != editor {
-                        clarification = .conversation
-                        return false
-                    }
-                    if let intent, intent.kind == .assistant || intent.kind == .message,
-                       !RoutineSend.assistantRecipient(intent.recipient,editor:editor) {
-                        clarification = .conversation
-                        return false
-                    }
-                    if !DesktopSafety.matchesAssistantText(observed.text,expected) {
-                        let diff = zip(observed.text.utf16,expected.utf16).prefix(while: { $0 == $1 }).count
-                        let unit = observed.text.utf16.dropFirst(diff).first
-                        let structural = unit.map { [9,10,13,32,160,8203,65279,65532].contains(Int($0)) ? Int($0) : -1 } ?? -2
-                        self.log.write("local",["type":"draft_difference","expected_utf16":expected.utf16.count,
-                                                "observed_utf16":observed.text.utf16.count,
-                                                "prefix_utf16":diff,"structural_unit":structural])
-                        clarification = editor == nil ? .draft : .differentText
-                        return false
-                    }
-                }
-                let message = observed.flatMap { draft in
-                    // Legacy calls asked for a review without classifying it.
-                    // Infer only from an actual, complete edit in the intended assistant.
-                    let verified = draft.assistant && DesktopSafety.matchesAssistantText(draft.text,self.expectedAssistantDraft)
-                    guard routine, act.review == .routine_send || verified,
-                          !checking || draft.assistant else { return nil as ToolBridge.Message? }
-                    if self.lastReviewTurn != turn || self.interruptedDraft == draft { return draft }
-                    // A user can request several distinct updates to an assistant.
-                    if draft.assistant && self.attempted.contains(where:{ $0.assistant }) && self.interruptedDraft == nil {
-                        return draft
-                    }
-                    return nil
-                }
-                let inOriginalWindow = message != nil && sameWindow
-                let preview = message.flatMap { draft -> String? in
-                    let composed = draft.assistant && DesktopSafety.matchesAssistantText(draft.text,expected)
-                    if checking {
-                        guard original?.codexThrough == request, composed, intent?.authority == .ordinary, intent?.kind == .assistant,
-                              intent?.recipient == draft.destination, intent?.window_only == false else { return nil }
-                        return RoutineSend.codexPreview(draft)
-                    }
-                    if !draft.assistant && (!draft.attachments.isEmpty || self.selectedFile != nil) {
-                        return RoutineSend.prepared(intent,request:words,message:draft,
-                                                    sameWindow:inOriginalWindow,edited:self.bodyEdits.includes(draft.destination),
-                                                    attached:self.selectedFile)
-                    }
-                    if inOriginalWindow, let prior, prior.shown, prior.request + 1 == request,
-                       prior.window == window, prior.message == draft, !self.bodyEdits.includes(draft.destination),
-                       intent?.authority == .ordinary, intent?.kind == .answer, intent?.recipient == draft.destination,
-                       let body = intent?.body, RoutineSend.matches(body,draft.text,spoken:spoken) {
-                        return RoutineSend.summary(destination:draft.destination,text:draft.text)
-                    }
-                    if draft.assistant && self.board.retainedUpdates(in:request) { return nil }
-                    let instruction = resume == nil ? words : (self.history.last?.text ?? "")
-                    return RoutineSend.preview(intent,request:instruction,message:draft,spoken:spoken,
-                                               sameWindow:inOriginalWindow,composed:composed,resuming:resume != nil)
-                }
-                if observed?.assistant == true, preview == nil, act.review == .routine_send, !checking,
-                   intent?.authority != .consequential, resume != nil || editor != nil ||
-                   (spoken && !RoutineSend.mentions("Codex",in:self.history.last?.text ?? "")) {
-                    if let message, intent?.authority == .ordinary, intent?.kind == .assistant || intent?.kind == .message,
-                       intent?.window_only == true, !inOriginalWindow,
-                       DesktopSafety.matchesAssistantText(message.text,expected) {
-                        clarification = .originWindow
-                    } else {
-                        clarification = .intent
-                    }
-                    return false
-                }
-                // Sound can stop the countdown before the cancellation words
-                // arrive. A delayed withdrawal cannot reopen that same draft.
-                if spoken, preview == nil, let observed, let cancelled = self.voiceCancelledDraft,
-                   observed.destination == cancelled.destination, observed.payload == cancelled.payload,
-                   observed.attachments == cancelled.attachments, observed.assistant == cancelled.assistant {
-                    self.log.write("local",["type":"cancelled_draft_held"])
-                    return false
-                }
-                if act.review != .explicit && intent?.authority != .consequential && preview == nil {
-                    let reason = !routine ? "turn" : message == nil ? "composer" :
-                        window == nil ? "missing_origin" : currentWindow == nil ? "missing_focus" :
-                        !inOriginalWindow ? "changed_window" : "request"
-                    self.log.write("local",["type":"review_fallback","reason":reason])
-                    if (spoken || intent?.authority == .conflict || intent?.authority == .unclear), !checking, let message, !message.assistant, message.attachments.isEmpty,
-                       self.selectedFile == nil, RoutineSend.ordinary(message) {
-                        // A missing instruction or scope is a question, never a
-                        // timed-out refusal. Keep the microphone open.
-                        self.abandoned[request] = message.destination.lowercased()
-                        if inOriginalWindow, let window, let intent, intent.kind == .clarify,
-                           RoutineSend.addressed(intent,request:words,message:message,spoken:true,sameWindow:true) {
-                            self.clarificationDraft = (request,window,message,false)
-                        }
-                        clarification = !inOriginalWindow && intent?.window_only == true && intent?.kind != .clarify ? .scope : .intent
-                        return false
-                    }
-                }
-                let requestedSeconds = act.reviewSeconds ?? 5
-                self.reviewSeconds = (5...10).contains(requestedSeconds) ? requestedSeconds : 5
                 self.reviewPoint = bridge.reviewPoint(act)
-                self.timedReview = preview != nil
-                candidate = observed
-                var reviewAudio = self.audio
-                reviewAudio.listeningForCancel = self.timedReview
-                reviewAudio.confirming = true
-                self.audio = reviewAudio
+                self.timedReview = timed
+                self.audio.confirming = true
                 defer {
                     self.reviewPoint = nil
                     self.timedReview = false
                 }
-                // A zero interval can skip only the pause. The same target,
-                // draft, activation and duplicate checks still run.
-                let immediate = requestedSeconds == 0 && !checking && !spoken && !self.currentRequest.isEmpty
-                    && preview != nil && RoutineSend.hasWaiver(intent,request:words)
-                    && message?.attachments.isEmpty == true && self.selectedFile == nil
-                    && message?.assistant == false
-                    && self.interruptedDraft == nil && self.ledger.uncertainNote() == nil
-                    && self.attempted.isEmpty && self.lastReviewTurn != turn
-                self.lastReviewTurn = self.approvalTurn
-                self.reviewSource = immediate ? "direct" : "unknown"
-                let choice = immediate ? true : await confirm(preview ?? label)
-                self.log.write("local",["type":"review_choice","source":self.reviewSource,"timed":self.timedReview && !immediate,"allowed":choice,"expired":self.expiredReview])
-                unavailable = self.reviewSource == "unavailable"
-                if unavailable && turn == self.approvalTurn { self.unavailableDraft = observed }
-                if !choice, !checking, turn == self.approvalTurn, let observed, !observed.assistant,
-                   ["voice","button","typed","escape","timeout"].contains(self.reviewSource) {
-                    self.abandoned[request] = observed.destination.lowercased()
+                self.reviewSource = "unknown"
+                shown = true
+                let card = act.effect.map { "Expected effect · " + $0.claim + "\n" + details } ?? details
+                self.stoppedByModel = false
+                let asking = Task { @MainActor in await confirm(card) }
+                self.asking = asking
+                var choice = await withTaskCancellationHandler { await asking.value } onCancel: { asking.cancel() }
+                self.asking = nil
+                if self.stoppedByModel {
+                    self.reviewSource = "model"
+                    choice = false
+                } else if self.executor.reviewEscapePressed {
+                    self.reviewSource = "escape"
+                    choice = false
                 }
-                if !choice, preview != nil, !checking, request > 0, request == self.requestNumber,
-                   ["voice","button","typed","escape"].contains(self.reviewSource) {
-                    self.cancelledSends.insert(request)
-                    if self.reviewSource == "voice" { self.voiceCancelledDraft = observed }
+                self.log.write("local",["type":"review_choice","source":self.reviewSource,"timed":self.timedReview,"allowed":choice,"expired":self.expiredReview])
+                if ["unavailable","interrupted"].contains(self.reviewSource) { refusal = .countdown }
+                if !choice {
+                    if submission, !checking, request == self.requestNumber,
+                       ["voice","button","typed","escape"].contains(self.reviewSource) { self.cancelledSends.insert(request) }
                 }
-                windowChanged = choice && preview != nil && inOriginalWindow && window != self.activeWindow()
                 return choice
             }
-            if duplicate {
-                self.audio.confirming = false
-                log.write("local",["type":"duplicate_held"])
-                return .alreadyAttempted
+            // Escape can land after countdown expiry during target recheck.
+            if shown && executor.reviewEscapePressed {
+                reviewSource = "escape"
+                if submission, !checking, request == requestNumber { cancelledSends.insert(request) }
+                log.write("local",["type":"review_escape","allowed":false])
+                outcome = .declined
+                refusal = nil
             }
-            if let clarification { outcome = .invalidated(clarification) }
-            if unavailable { outcome = .invalidated(.countdown) }
-            if resume != nil, turn == approvalTurn, candidate != nil { unreadEdit = nil }
-            if turn == approvalTurn, request == requestNumber, routine, !checking, spoken, resume == nil,
-               outcome == .invalidated(.unreadable) || outcome == .invalidated(.differentText),
-               let expected, !expected.isEmpty, let editor, let intent,
-               intent.kind == .assistant || (intent.kind == .message && intent.body == expected),
-               intent.authority == .ordinary, act.review == .routine_send,
-               !attempted.contains(where:{ $0.assistant && DesktopSafety.matchesAssistantText($0.text,expected) }),
-               RoutineSend.assistantRecipient(intent.recipient,editor:editor),
-               !intent.window_only || (requestWindow != nil && requestWindow == activeWindow()) {
-                unreadEdit = (request,goal,linked?.revision,expected,editor)
-            }
-            if windowChanged { outcome = .invalidated(.window) }
-            if outcome == .approved && interrupted() {
-                outcome = .invalidated(.input)
-            }
-            if turn == approvalTurn {
-                interruptedDraft = nil
-                if let candidate, outcome == .approved {
-                    attempted.append(candidate)
-                    var reserved: Update?
-                    if candidate.assistant {
-                        let update = Update(origin ?? requestNumber,candidate)
-                        if updates.insert(update).inserted { reserved = update }
-                    }
-                    pendingSubmission = (candidate,executor.activations,reserved)
-                }
-                if case .invalidated(let reason) = outcome, [.control,.focus,.draft].contains(reason) {
-                    interruptedDraft = candidate
-                }
+            if let refusal { outcome = .invalidated(refusal) }
+            if outcome == .approved && interrupted() { outcome = .invalidated(.input) }
+            if turn == approvalTurn, let candidate, outcome == .approved {
+                pendingSubmission = candidate
+                pendingSubmission?.at = Date()      // The countdown has run. This is the time of the press.
             }
         } else {
             audio.confirming = true
@@ -1410,9 +1509,8 @@ struct SessionAudio {
         var event: Object = ["type":"review_validated","allowed":outcome == .approved]
         if case .invalidated(let change) = outcome { event["reason"] = change.rawValue }
         log.write("local",event)
-        if outcome == .declined { audio.suppressAfterDenial = true }
+        if outcome == .declined, reviewSource != "model" { audio.suppressAfterDenial = true }
         audio.confirming = false
-        audio.listeningForCancel = false
         return outcome
     }
 
@@ -1425,12 +1523,6 @@ struct SessionAudio {
         try Self.preflight(mic:microphone)
         ticket = executor.generation
         logStart(seconds:seconds,denyRisky:denyRisky)
-        if case .text(let text) = request, denyRisky && LiveBrain.risky(text) {
-            log.write("local", ["type": "request", "text": text])
-            log.write("local", ["type": "needs_confirmation", "allowed": false])
-            stop("REFUSED")
-            return "REFUSED"
-        }
         guard !key.isEmpty else { throw SessionIssue.credential }
         renderedBuffers = 0
         try await capture.start()
@@ -1451,11 +1543,69 @@ struct SessionAudio {
     private func run(_ request: Request, key: String, deadline: ContinuousClock.Instant?,
                      denyRisky: Bool, confirm: @escaping (String) async -> Bool) async throws -> String {
         // Only the app's open-ended session reconnects. A harness run ends with its connection.
-        try await sustain(renew:onAnswer != nil && !denyRisky,deadline:deadline) { seed in
+        try await sustain(renew:renews && !denyRisky,deadline:deadline) { seed in
             let device = request.makeDevice()
             if self.speakerEnabled { try device?.enableOutput() }
             defer { self.renderedBuffers += device?.renderedBuffers ?? 0 }
             return try await self.attempt(request,seed:seed,device:device,key:key,deadline:deadline,denyRisky:denyRisky,confirm:confirm)
+        }
+    }
+
+    // Commands of this act that ran before its card opened: open_app and what stood before the click on Send.
+    private var ranFirst: (call: String?, count: Int)?
+    private func unrun(_ call: String?) -> String {
+        guard let ranFirst, let call, ranFirst.call == call else { return unrun(0) }
+        if let lastEffect { ledger.stopped(callID:lastEffect) }
+        return unrun(ranFirst.count)
+    }
+    private func unrun(_ before: Int) -> String {
+        before == 0 ? "The action did not run. 0 inputs were posted."
+            : "The commands before the card ran (\(before)). The press on the card did not run."
+    }
+    // What the user saw on the card and how it ended.
+    private func recordCard(_ card: String, _ outcome: ToolBridge.Review, of own: Card, call: String?, host: Bool, turn: Int) {
+        let end = switch reviewSource {
+        case "typed": "the user typed"
+        case "model": "the assistant called stop"
+        case "escape": "the user pressed Escape"
+        case "tab": "the user pressed Tab"
+        case "button": "the user clicked a button on it"
+        case "countdown": "the countdown ended"
+        case "timeout": "time ran out"
+        case "unavailable", "interrupted": "it was interrupted"
+        default: "it closed"
+        }
+        conversation.card(card,call:call)
+        if outcome == .approved { approvedCard = (end,own,host,turn) }     // Recorded with its count once it has run.
+        else {
+            recordOutcome("a card was shown and \(end). " + unrun(call),
+                          expiredReview ? .expired : .stopped,card:own,host:host,turn:turn)
+        }
+    }
+    // Approved, and no result came. Mostly a stop or the user's hands before the action began.
+    private func dropApprovedCard() {
+        guard let left = approvedCard else { return }
+        approvedCard = nil
+        let began = effectCard.map { $0.call == left.card.call } ?? false
+        recordOutcome("a card was shown and \(left.end). "
+                        + (began ? "The action began and its outcome is unknown." : unrun(left.card.call)),
+                      began ? .cutOff : .notRun,card:left.card,host:left.host,turn:left.turn)
+    }
+
+    // The transport and the offline packet tests share the exact review binding.
+    package func reviewHandler(bridge: ToolBridge, denyRisky: Bool,
+                               confirm: @escaping (String) async -> Bool) -> (String) async -> ToolBridge.Review {
+        { [weak self] pending in
+            guard let self else { return .declined }
+            var shown: String?
+            let call = brain?.pendingCall, host = brain?.hostTurn == true, own = card ?? newCard(nil), turn = approvalTurn
+            approvedCard = nil
+            let outcome = await self.review(pending,bridge:bridge,denyRisky:denyRisky) { card in
+                shown = card
+                return await confirm(card)
+            }
+            if let shown { self.recordCard(shown,outcome,of:own,call:call,host:host,turn:turn) }
+            return outcome
         }
     }
 
@@ -1464,7 +1614,15 @@ struct SessionAudio {
                          confirm: @escaping (String) async -> Bool) async throws -> String {
         // A rebuilt connection may start while the user has control. It then starts paused.
         if seed != nil { absorbInput(); if let stopped { return stopped } } else { try checkInput() }
+        #if DEBUG
+        try checkMicrophone(device)
+        #endif
         let session = try Session(model: .live, wave: device, log: log, config: configuration)
+        #if DEBUG
+        let transport: any Brain = meter.map { MeteredTransport(session,meter:$0) } ?? session
+        #else
+        let transport = session
+        #endif
         connection = session
         if audio.muted || !audio.output { session.setAudio(input:audio.input,output:audio.output) }
         let bridge = ToolBridge(executor: executor, validate: { [weak self, boundary, beforeEvent] event in
@@ -1476,45 +1634,33 @@ struct SessionAudio {
             }
             #endif
         })
-        bridge.assistantEdit = { [weak self] previous,expected,editor in
-            self?.assistantEdit(previous:previous,expected:expected,editor:editor)
-        }
-        // A web editor may recreate its text node after an edit. Remember
-        // the edit for the whole request window, independent of node identity.
-        bridge.onBodyEdit = { [weak self] window, name in
-            guard let self, window == nil || window == self.requestWindow else { return }
-            self.bodyEdits.record(name)
-        }
         bridge.onAttachment = { [weak self] name,window in
             guard let self else { return }
             self.selectedFile = window != nil && window == self.requestWindow ? name : nil
         }
+        bridge.clearPointers = clearPointers
         bridge.clearPointer = clearPointer
-        let live = LiveBrain(transport: session, log: log, settle: { [unowned self] in
-            let arrival = ticket
-            let stable = try await capture.settle(region: boundary?.region)
-            try checkInput()
-            guard arrival == ticket else { throw InputFailure.interrupted }
-            try await refreshAfterTakeover()
-            return stable
-        }, capture: { [unowned self] in
-            let (record, jpeg, hash) = try capture.shot(bridge: bridge, region: boundary?.region)
-            remember(record.id, capture.reference)
-            try onScreenshot?(record.id, jpeg)
-            let m = record.mapping
-            return (Frame(id: record.id, bounds: CGRect(x: m.display.x, y: m.display.y,
-                    width: m.display.widthPt, height: m.display.heightPt), width: m.shotW, height: m.shotH), jpeg, hash)
-        }, execute: { [unowned self] act, approved in
+        bridge.onRefusedCheck = { [weak self] stage,reason in
+            self?.log.write("local",["type":"input_check","stage":stage.rawValue,"reason":reason])
+        }
+        // Weak for the reason given at enableObservation.
+        let live = LiveBrain(transport: transport, log: log, settle: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await settled(ordinary:false)
+        }, capture: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try picture(bridge)
+        }, execute: { [weak self] act, approved in
+            guard let self else { throw CancellationError() }
             try checkInput()
             try Self.preflight(mic: device == nil)
             try beforeAct?(act)
+            #if DEBUG
+            if let refused = confinedRefusal(act,approved:approved) { return refused }
+            #endif
             do { try boundary?.check(act) }
             catch { return BatchResult(Array(repeating: .invalid, count: act.commands.count), note: String(describing: error)) }
-            if let held = guardEffect(act,approved:approved) { return held }
-            let result = await bridge.run(act, ticket: ticket, confirmed: approved)
-            effectFinished(result)
-            self.log.write("local", ["type": "execution", "frame_id": act.frame_id,
-                                     "statuses": result.results.map(\.status)])
+            let result = await run(act,approved:approved,bridge:bridge)
             try checkInput()
             if !result.results.contains(.confirm) && !result.results.contains(.interrupted) {
                 if boundary != nil { try await Task.sleep(for: .milliseconds(450)) }
@@ -1522,10 +1668,10 @@ struct SessionAudio {
                 try await boundary?.observed(act, result)
             }
             return result
-        }, review: { [unowned self] pending in
-            await review(pending,bridge:bridge,denyRisky:denyRisky,confirm:confirm)
-        })
+        }, review: reviewHandler(bridge:bridge,denyRisky:denyRisky,confirm:confirm))
+        attachCapture(live)
         enableObservation(live)
+        secureInput = { IsSecureEventInputEnabled() }
         attachTasks(live)
         live.seed = seed ?? []
         live.onExpiry = { [weak self] at in
@@ -1533,12 +1679,10 @@ struct SessionAudio {
             policy.connected(expiresAt:clock.now + .seconds(at - Date().timeIntervalSince1970))
         }
         live.endOnRefusal = denyRisky
-        if let memory, memory.enabled {
-            let tools = MemoryTools(store: memory, session: sessionID)
-            live.memory = { tools.handle($0, arguments: $1) }
-        }
+        live.denyUnscopedActions = denyRisky && boundary == nil
         live.initialFrameReady = onReady != nil
         live.onAct = onAct
+        live.onActEnd = onActEnd
         live.onResumeSpeech = { [weak self] in
             guard let self, audio.input, resume(control:.voice) else { return false }
             onResumeSpeech?()
@@ -1554,7 +1698,6 @@ struct SessionAudio {
         defer {
             monitor.cancel()
             live.close()
-            finishSubmission()
             invalidateFrames = nil
             brain = nil
             connection = nil

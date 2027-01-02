@@ -2,44 +2,70 @@ import Foundation
 import TandemInput
 
 public struct Act: Decodable, Sendable {
-    package static let returnRule = "Only waits may follow the return key or typed text containing a line break. Send later commands in a separate act using the new frame."
+    // The proposal states its expected effect. Only the host selects a review.
+    package enum Effect: String, Decodable, CaseIterable, Sendable {
+        case local = "none", external, payment, deletion, security, unknown
+        package var claim: String {
+            switch self {
+            case .local: "Local edit or navigation"
+            case .external: "External action"
+            case .payment: "Payment"
+            case .deletion: "Deletion"
+            case .security: "Security approval"
+            case .unknown: "Uncertain effect"
+            }
+        }
+    }
+    package let effect: Effect?
 
     // One mutually exclusive review classification. Older callers used
     // needs_confirmation for every submission, even routine messages.
-    package enum ReviewMode: String, Sendable { case routine_send, explicit, unclassified }
-    // Terra describes what the current user requested. The session checks
-    // the evidence against the current input and the executor's readback.
-    package struct SendIntent: Decodable, Sendable {
-        package enum Kind: String, Decodable, Sendable, CaseIterable {
-            case message, assistant, answer, repeatSend = "repeat", attachment, edit, clarify
-        }
-        package enum Authority: String, Decodable, Sendable, CaseIterable { case ordinary, conflict, consequential, unclear }
-        package let authority: Authority
+    package enum ReviewMode: String, Sendable { case routine_send, countdown, explicit, unclassified, invalid }
+    // What the model says it sends. It fills in the card where this Mac cannot read the screen.
+    package struct SendIntent: Sendable, Equatable {
+        package enum Kind: String, Decodable, Sendable, CaseIterable { case message, assistant, attachment, edit }
         package let kind: Kind
         package let recipient: String
-        package let window_only: Bool
-        package let action: String?
         package let body: String?
-        package let skip_wait: String?
     }
     package let send: SendIntent?
     package let review: ReviewMode?
-    package let reviewSeconds: Int?
     public let frame_id: String
     public let commands: [Command?]
-    // A review can bind only to a draft that already exists. Ignore a
-    // trailing wait, but never let a type + submit pair skip the readback.
-    package var combinesDraftAndSubmit: Bool {
-        var typed = false
-        for command in commands {
-            switch command {
-            case .type: typed = true
-            case .key(let keys) where keys.last == "return" && typed: return true
-            case .click where typed: return true
-            default: continue
+    // The model classifies a request. The host binds the review to one
+    // activation, regardless of the app or how it exposes its editor.
+    // Decide whether a submission was proposed independently of whether
+    // the command list is eligible for a single review. A malformed batch
+    // must never silently become a group of reversible commands.
+    package var declaresSubmission: Bool {
+        if let send {
+            guard send.kind != .edit else { return false }
+            return commands.contains {
+                switch $0 {
+                case .click, .key: true
+                default: false
+                }
             }
         }
-        return false
+        return review == .routine_send
+    }
+    package var isOrdinarySubmission: Bool {
+        declaresSubmission && isSingleActivation && review != .explicit && review != .invalid && review != .countdown
+    }
+    package var isSingleActivation: Bool {
+        guard !commands.isEmpty, commands.dropFirst().allSatisfy({
+            if case .wait = $0 { return true }
+            return false
+        }) else { return false }
+        switch commands[0] {
+        case .click(_,_,.left,1): return true
+        case .key(let keys): return declaresSubmission || review == .countdown || review == .explicit || keys.last == "return" || keys == ["space"]
+        default: return false
+        }
+    }
+
+    func isSame(as other: Act) -> Bool {
+        commands == other.commands && review == other.review && effect == other.effect && send == other.send
     }
 
     package var multipleClicks: Bool {
@@ -47,29 +73,48 @@ public struct Act: Decodable, Sendable {
     }
 
     public init(frameID: String, commands: [Command?]) {
+        self.effect = nil
         self.send = nil
         self.review = nil
-        self.reviewSeconds = nil
         self.frame_id = frameID
         self.commands = commands
     }
 
-    private enum Field: CodingKey { case frame_id, commands, review, review_seconds, send, routine_send, needs_confirmation }
+    private enum Field: CodingKey { case frame_id, commands, effect, review, send, routine_send, needs_confirmation }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Field.self)
-        if c.contains(.review) {
-            let kind = try? c.decode(String.self, forKey:.review)
-            review = kind == "routine_send" && !c.contains(.needs_confirmation) && !c.contains(.routine_send)
-                ? .routine_send : .explicit
+        effect = try? c.decode(Effect.self,forKey:.effect)
+        let tagged = !c.contains(.effect) && (try? c.decode(String.self,forKey:.review)) == "routine_send"
+        send = try? SendIntent(from:c.superDecoder(forKey:.send),tagged:tagged)
+        if c.contains(.send), !((try? c.decodeNil(forKey:.send)) ?? false), send == nil {
+            review = .invalid
+        } else if c.contains(.effect) {
+            if c.contains(.review) || c.contains(.routine_send) || c.contains(.needs_confirmation) {
+                review = .invalid
+            } else {
+                switch effect {
+                case .local where send == nil || send?.kind == .edit: review = nil
+                case .local, .external, .unknown: review = send == nil ? .countdown : .routine_send
+                case .payment, .deletion: review = .explicit
+                case .security, nil: review = .invalid
+                }
+            }
+        } else if c.contains(.review) {
+            // A mixed or malformed request conveys no authority. It cannot
+            // fall back to an explicit payment/deletion or a timed send.
+            switch try? c.decode(String.self,forKey:.review) {
+            case _ where c.contains(.needs_confirmation) || c.contains(.routine_send): review = .invalid
+            case "routine_send": review = .routine_send
+            case "countdown": review = .countdown
+            case "explicit": review = .explicit
+            default: review = .invalid
+            }
         } else if c.contains(.routine_send) {
             let asked = (try? c.decode(Bool.self,forKey:.needs_confirmation)) == true
-            review = (try? c.decode(Bool.self,forKey:.routine_send)) == true ? .routine_send : (asked ? .explicit : nil)
+            review = (try? c.decode(Bool.self,forKey:.routine_send)) == true ? .routine_send : (asked ? .unclassified : nil)
         } else {
             review = (try? c.decode(Bool.self,forKey:.needs_confirmation)) == true ? .unclassified : nil
         }
-        send = try? c.decode(SendIntent.self,forKey:.send)
-        let duration = try? c.decode(Int.self,forKey:.review_seconds)
-        reviewSeconds = review == .routine_send ? duration : nil
         frame_id = (try? c.decode(String.self, forKey: .frame_id)) ?? ""
         var list = try c.nestedUnkeyedContainer(forKey: .commands)
         var parsed: [Command?] = []
@@ -111,6 +156,7 @@ public struct CommandResult: Encodable, Equatable, Sendable {
     public static let failed = Self(status: "failed", code: "execution_failed")
     public static let stale = Self(status: "skipped", code: "stale_context")
     public static let interrupted = Self(status: "interrupted", code: "user_input")
+    public static let stopped = Self(status: "interrupted", code: "stop")
     public static let skipped = Self(status: "skipped", code: nil)
     public static let confirm = Self(status: "needs_confirmation", code: nil)
 }
@@ -135,10 +181,21 @@ public struct BatchResult: Encodable, Sendable {
     public var results: [CommandResult]
     public var posted_characters: Int?
     public var note: String?
+    /// What the card of this action showed. A value of its own, since it can hold typed text.
+    public var card_showed: String?
+    /// The index of the command that was the press of its card, for this Mac's own record. It ran if its row says so
+    /// and was cut off otherwise. Nil: no press, also if a click used the card up and the Return behind it stayed out.
+    package var press: Int?
+    /// Commands that had run before the card opened behind open_app. The card decided on the rest.
+    package var ranBefore = 0
     public var front_app: String?
     public var click: ClickTarget?
     public var frame_id: String?
     public var screenshot: Data?
+
+    private enum CodingKeys: String, CodingKey {
+        case results, posted_characters, note, card_showed, front_app, click, frame_id, screenshot
+    }
 
     public init(_ results: [CommandResult], note: String? = nil) {
         self.results = results
@@ -152,11 +209,27 @@ public struct ClickTarget: Codable, Sendable, Equatable {
     public let role: String
     public let label: String
     public let windowID: Int
+    // Process identity is only for local replay protection.
+    var ownerPID: pid_t?
+    private enum CodingKeys: String, CodingKey { case app, window, role, label, windowID }
     public init(app: String, window: String, role: String, label: String, windowID: Int) {
         self.app = app
         self.window = window
         self.role = role
         self.label = label
         self.windowID = windowID
+    }
+}
+
+extension Act.SendIntent {
+    private enum Field: CodingKey { case kind, recipient, body }
+
+    package init(from decoder: Decoder, tagged:Bool = false) throws {
+        let c = try decoder.container(keyedBy: Field.self)
+        // Earlier kinds such as repeat, answer and clarify are ordinary messages.
+        let name = tagged && !c.contains(.kind) ? nil : try c.decode(String.self,forKey:.kind)
+        kind = name.flatMap(Kind.init) ?? .message
+        recipient = try c.decodeIfPresent(String.self,forKey:.recipient) ?? ""
+        body = try c.decodeIfPresent(String.self,forKey:.body)
     }
 }

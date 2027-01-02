@@ -6,28 +6,23 @@ import TandemLive
 // Pieces that let a session outlive one connection. The service ends a
 // connection near `expires_at` and connections can drop. There is no resume:
 // a new connection starts from text only and has no visual memory. These
-// types decide when to renew, what to tell the new connection and which
-// actions must not run twice. The session loop wires them in.
+// types decide when to renew and what to tell the new connection. The session
+// loop wires them in.
 
 // MARK: Effect ledger
 
 /// The record of what Tandem tried to do to the Mac. An effect whose result
-/// never reached the model is uncertain after a connection loss. The same work
-/// is refused once so the model looks at a fresh screenshot first.
+/// never reached the model is uncertain after a connection loss, and the next
+/// connection is told so. The record never holds an action back.
 package struct EffectLedger: Sendable {
     package static let capacity = 64
-    package static let noteLimit = 2_000          // Characters in uncertainNote()
-    package static let typedTail = 24             // Same rule as LiveBrain
-    private static let noteEntries = 12
-    private static let taskLimit = 60
 
     package enum State: Equatable, Sendable {
         case begun        // Dispatched, no result yet.
         case finished     // Result known here. Nothing shows yet that the model received it.
         case delivered    // The model received the result.
-        case noEffect     // Nothing was posted, or the act only waits.
+        case noEffect     // Nothing was posted.
         case uncertain    // The connection ended before the model saw a result.
-        case reviewed     // Refused once after the loss. The model was told to look.
     }
 
     package struct Entry: Sendable {
@@ -39,47 +34,55 @@ package struct EffectLedger: Sendable {
         package var state: State
         package var statuses: [String]?
         package var postedCharacters: Int?
-        var focusedTextField = false
-        package var approvalRenewed = false
-        package var heldBy: String?   // The refusal, until the model shows it has it.
-    }
-
-    package enum Verdict: Equatable, Sendable {
-        case allow
-        /// Do not dispatch. Return the note to the model as the act's result.
-        case refuse(String)
-        /// Dispatch only after a fresh, explicit Yes for this exact act.
-        /// Never reuse an approval from before the loss.
-        case requireApproval(String)
+        var hidden = false            // It typed into a password field. The note leaves the text out.
     }
 
     package private(set) var entries: [Entry] = []
-    private var epoch = 0
+    package private(set) var epoch = 0
 
     package init() {}
 
-    /// Call just before a batch is dispatched.
-    package mutating func begin(callID: String, act: Act, task: String?, needsApproval: Bool = false) {
-        let acts = act.commands.contains { command in
+    // Waiting never posts input.
+    private static func needsEntry(_ act: Act) -> Bool {
+        act.commands.contains { command in
             guard let command else { return false }
             if case .wait = command { return false }
             return true
         }
+    }
+
+    /// Call just before a batch is dispatched.
+    package mutating func begin(callID: String, act: Act, task: String?, needsApproval: Bool = false, hidden: Bool = false) {
+        guard Self.needsEntry(act) else { return }
+        if entries.count >= Self.capacity {
+            // Settled work goes first, then the oldest.
+            entries.remove(at:entries.firstIndex { [.delivered,.noEffect].contains($0.state) } ?? 0)
+        }
         entries.append(Entry(callID: callID, commands: act.commands, task: task, needsApproval: needsApproval,
-                             epoch: epoch, state: acts ? .begun : .noEffect))
-        trim()
+                             epoch: epoch, state: .begun, hidden: hidden))
+    }
+
+    /// The card behind open_app is approved. The same entry goes on, so nothing in it is told twice.
+    package mutating func resume(callID: String) {
+        guard let index = entries.lastIndex(where:{ $0.callID == callID }) else { return }
+        entries[index].statuses = nil
+        if entries[index].state != .uncertain { entries[index].state = .begun }
+    }
+    /// That card was not approved. What stood behind it did not run.
+    package mutating func stopped(callID: String) {
+        guard let index = entries.lastIndex(where:{ $0.callID == callID }) else { return }
+        entries[index].statuses = entries[index].statuses?.map { $0 == "needs_confirmation" ? "skipped" : $0 }
     }
 
     /// Call when the executor returns. A result that arrives after a loss is
     /// recorded but the entry stays uncertain: the model never saw it.
-    package mutating func finish(callID: String, result: BatchResult) {
+    package mutating func finish(callID: String, result: BatchResult, hidden: Bool = false) {
         guard let index = entries.lastIndex(where: { $0.callID == callID && $0.statuses == nil }) else { return }
         entries[index].statuses = result.results.map(\.status)
         entries[index].postedCharacters = result.posted_characters
-        if let click = result.click {
-            entries[index].focusedTextField = ["AXTextField","AXTextArea"].contains(click.role)
-        }
-        let none = result.results.allSatisfy {
+        entries[index].hidden = entries[index].hidden || hidden
+        // A posted prefix outweighs an all-skipped command summary.
+        let none = (result.posted_characters ?? 0) == 0 && result.results.allSatisfy {
             $0.status == "skipped" || $0.status == "needs_confirmation" || $0.code == "invalid_command"
         }
         switch entries[index].state {
@@ -92,131 +95,55 @@ package struct EffectLedger: Sendable {
     /// Call once the service has shown, on the current connection, that it has the
     /// result. Sending it is not enough: a queued message is lost if the peer closes.
     package mutating func delivered(callID: String) {
-        for index in entries.indices where entries[index].heldBy == callID { entries[index].heldBy = nil }
         guard let index = entries.lastIndex(where: { $0.callID == callID && $0.epoch == epoch }),
               entries[index].state == .finished else { return }
         entries[index].state = .delivered
     }
 
+    /// The model of connection `seen` acted or answered after its first messages, so it has read what was
+    /// uncertain before that connection. Later connections need not be told the result may be missing.
+    package mutating func noteReceived(epoch seen: Int) {
+        for index in entries.indices where entries[index].state == .uncertain && entries[index].epoch < seen {
+            entries[index].state = .delivered
+        }
+    }
+
     /// Call when the connection ends for any reason other than Stop.
     package mutating func connectionLost() {
-        for index in entries.indices
-            where [.begun, .finished].contains(entries[index].state) || entries[index].heldBy != nil {
+        for index in entries.indices where [.begun, .finished].contains(entries[index].state) {
             entries[index].state = .uncertain
-            entries[index].heldBy = nil
-            entries[index].approvalRenewed = false
         }
         epoch += 1
     }
 
-    /// What an act does, whatever its shape: no waits, and text typed in a row is one text.
-    private static func work(_ commands: [Command?]) -> [Command?] {
-        var steps: [Command?] = []
-        for command in commands {
-            switch command {
-            case .wait?, .type("")?: continue
-            case .type(let more)?:
-                guard case .type(let text)?? = steps.last else { fallthrough }
-                steps[steps.count - 1] = .type(text + more)
-            default: steps.append(command)
-            }
-        }
-        return steps
-    }
-
-    /// True if `commands` start by doing everything `part` does. The last text may go on.
-    private static func covers(_ commands: [Command?], _ part: [Command?]) -> Bool {
-        let whole = work(commands), part = work(part)
-        guard let last = part.last, whole.count >= part.count,
-              whole.prefix(part.count - 1) == part.dropLast() else { return false }
-        if case .type(let text)? = whole[part.count - 1], case .type(let start)? = last { return text.hasPrefix(start) }
-        return whole[part.count - 1] == last
-    }
-
-    /// Call before dispatching any act. A refusal is returned as the result of `callID`.
-    package mutating func check(act: Act, callID: String = "") -> Verdict {
-        let matches = entries.indices.filter {
-            [.uncertain, .reviewed].contains(entries[$0].state)
-                && (Self.covers(act.commands, entries[$0].commands) || Self.covers(entries[$0].commands, act.commands))
-        }
-        guard !matches.isEmpty else { return .allow }
-        // A shorter leading part of an approved act is not that act.
-        let blocked = matches.contains {
-            entries[$0].needsApproval && !entries[$0].approvalRenewed && Self.covers(act.commands, entries[$0].commands)
-        }
-        let approvalLine = " It needed approval. The earlier approval is void, so it needs a new approval from the user."
-        if matches.contains(where: { entries[$0].state == .uncertain }) {
-            for index in matches where entries[index].state == .uncertain {
-                entries[index].state = .reviewed
-                entries[index].heldBy = callID
-            }
-            return .refuse("All or part of this action may already have happened before the connection dropped. "
-                + "Look at the fresh screenshot and decide from what is on screen. Send it again only if it is still needed."
-                + (blocked ? approvalLine : ""))
-        }
-        if blocked {
-            return .requireApproval("This action ran before the connection dropped and its result is unknown."
-                + approvalLine)
-        }
-        return .allow
-    }
-
-    /// Call after the user gives a fresh Yes for this exact act. It covers what the act repeats.
-    package mutating func approved(act: Act) {
-        for index in entries.indices where entries[index].needsApproval && Self.covers(act.commands, entries[index].commands) {
-            entries[index].approvalRenewed = true
-        }
-    }
-
-    // A peer can rotate between a successful edit and the next model call.
-    // Keep duplicate protection for the edit. A fresh review still has to
-    // read back the addressed draft. Never waive an uncertain activation.
-    package var blocksTimedSend: Bool {
-        entries.contains { entry in
-            guard entry.state == .uncertain else { return false }
-            guard !entry.needsApproval, let statuses = entry.statuses,
-                  statuses.count == entry.commands.count, statuses.allSatisfy({ $0 == "succeeded" })
-            else { return true }
-            var steps = entry.commands[...]
-            if case .click(_,_,.left,1)?? = steps.first, entry.focusedTextField { steps = steps.dropFirst() }
-            if steps.first == .key(["cmd","a"]) { steps = steps.dropFirst() }
-            guard steps.count == 1, case .type(let text)?? = steps.first,
-                  !text.isEmpty else { return true }
-            // Bridge can only complete a multiline edit by pasting into a
-            // readable editor and verifying the result. Embedded paragraph
-            // breaks are text. A distinct Return command is still an effect.
-            let disallowed = CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn:"\r\n"))
-            return text.rangeOfCharacter(from:disallowed) != nil || text.last?.isNewline == true
-        }
-    }
-
-    /// Plain text for the new connection. Kinds and counts only, a short tail
-    /// of typed text and no coordinates.
-    package func uncertainNote() -> String? {
+    /// What ran, or may have run, with no sign that the model received the result. Facts for the
+    /// new connection, whole. Text typed into a password field is left out.
+    /// `secure`: a password field has the keyboard now, so an act still running may be typing into it.
+    package func uncertainNote(secure: Bool = false) -> String? {
         let open = entries.filter { $0.state == .uncertain }
         guard !open.isEmpty else { return nil }
-        var ran: [String] = [], unknown: [String] = []
-        for entry in open.prefix(Self.noteEntries) {
+        var ran = [String](), unknown = [String]()
+        func typed(_ entry: Entry) -> [String] { entry.commands.compactMap { if case .type(let text)? = $0 { text } else { nil } } }
+        func hides(_ entry: Entry) -> Bool { entry.hidden || (secure && entry.statuses == nil) }
+        let secrets = Set(entries.filter(hides).flatMap(typed))
+        for var entry in open {
+            entry.hidden = hides(entry) || !secrets.isDisjoint(with:typed(entry))
             var line = ""
-            if let task = entry.task, !task.isEmpty {
-                let short = task.count > Self.taskLimit ? String(task.prefix(Self.taskLimit)) + "…" : task
-                line += "Task “\(short)”: "
-            }
+            if let task = entry.task, !task.isEmpty { line += "Task “\(task)”: " }
             line += Self.describe(entry)
-            if entry.needsApproval { line += " It needed approval, which is now void." }
+            if entry.needsApproval { line += " It had been approved on a card." }
             if entry.statuses == nil { unknown.append(line) } else { ran.append(line) }
         }
-        var lines: [String] = []
-        for (lead, group, ask) in [
-            ("Ran on this Mac; you may not have received the result:", ran, "Look at the new screenshot before repeating."),
-            ("Outcome unknown, even to this Mac:", unknown, "Look at the new screenshot and do only what is still missing."),
+        var text = ""
+        for (lead, group) in [
+            ("Ran on this Mac before the connection ended; you may not have received the result:", ran),
+            ("Started before the connection ended; this Mac has no recorded outcome:", unknown),
         ] where !group.isEmpty {
-            lines.append(([lead] + group + [ask]).joined(separator: group.count > 1 ? "\n" : " "))
+            let gap = group.count > 1 ? "\n" : " "
+            text += (text.isEmpty ? "" : "\n") + lead
+            for line in group { text += gap + line }
         }
-        if open.count > Self.noteEntries { lines.append("And \(open.count - Self.noteEntries) more like these.") }
-        var note = lines.joined(separator: "\n")
-        if note.count > Self.noteLimit { note = String(note.prefix(Self.noteLimit - 1)) + "…" }
-        return note
+        return text
     }
 
     private static func describe(_ entry: Entry) -> String {
@@ -229,11 +156,11 @@ package struct EffectLedger: Sendable {
             case .type(let typed):
                 let total = typed.count
                 if let posted = postedLeft, posted < total {
-                    let shown = String(typed.prefix(max(posted, 0)))
                     text = "typed \(posted) of \(total) characters"
-                    if !shown.isEmpty { text += ", the posted part ending “\(tail(shown))”" }
+                    if entry.hidden { text += " into a password field" }
+                    else if posted > 0 { text += ": “\(typed.prefix(posted))”" }
                 } else {
-                    text = "typed \(total) characters ending “\(tail(typed))”"
+                    text = "typed \(total) characters" + (entry.hidden ? " into a password field" : ": “\(typed)”")
                 }
                 postedLeft = postedLeft.map { max($0 - total, 0) }
             case .key(let chord): text = "pressed \(chord.joined(separator: "+"))"
@@ -249,22 +176,6 @@ package struct EffectLedger: Sendable {
         }
         return parts.joined(separator: "; ") + "."
     }
-
-    private static func tail(_ text: String) -> String {
-        text.count > typedTail ? "…" + String(text.suffix(typedTail)) : text
-    }
-
-    // Drop settled entries first so uncertain ones keep their protection.
-    private mutating func trim() {
-        while entries.count > Self.capacity {
-            let settled = entries.firstIndex { [.delivered, .noEffect, .reviewed].contains($0.state) && !$0.blocking }
-            entries.remove(at: settled ?? 0)
-        }
-    }
-}
-
-private extension EffectLedger.Entry {
-    var blocking: Bool { state == .reviewed && (heldBy != nil || needsApproval && !approvalRenewed) }
 }
 
 // MARK: Renewal policy
@@ -410,68 +321,69 @@ package struct Busy: Equatable, Sendable {
 
 // MARK: Seed
 
-/// What the new connection may learn. Text only. There are deliberately no
-/// fields for approvals, frame ids, call ids or queued input.
+/// What the new connection is told. Text only. There are deliberately no fields for approvals,
+/// frame ids, call ids or queued input.
 package struct SeedInput: Sendable {
     package let openTasks: String
-    package let requests: [String]      // Full text, newest last.
-    package let uncertain: String?      // EffectLedger.uncertainNote()
-    package let approvalWasOpen: Bool
+    package let conversation: [Conversation.Line]   // Everything said and done, oldest first.
+    package let uncertain: String?                  // EffectLedger.uncertainNote()
+    package let cardWasOpen: Bool
+    package let outcome: String                     // What became of the latest request. Empty when nothing did.
+    package let state: [String]                     // What holds right now, such as the user's hands on the Mac.
 
-    package init(openTasks: String, requests: [String], uncertain: String?, approvalWasOpen: Bool) {
+    package init(openTasks: String, conversation: [Conversation.Line], uncertain: String? = nil,
+                 cardWasOpen: Bool = false, outcome: String = "", state: [String] = []) {
         self.openTasks = openTasks
-        self.requests = requests
+        self.conversation = conversation
         self.uncertain = uncertain
-        self.approvalWasOpen = approvalWasOpen
+        self.cardWasOpen = cardWasOpen
+        self.outcome = outcome
+        self.state = state
     }
 }
 
 package enum Seed {
-    package static let maxMessages = 128
-    package static let defaultBudget = 24_000   // Characters, standing in for 8,192 tokens.
+    /// The service holds 4,194,304 UTF-8 bytes and 128 items for each connection, seed and
+    /// screenshots included. A connection is replaced at 3 MiB (BackendHistory.due), so a
+    /// fuller seed would be replaced again before it could work.
+    package static let byteLimit = 2 * 1024 * 1024
 
-    package static let header = "This is a rebuilt conversation. The earlier connection ended. "
-        + "Check the screen on a fresh screenshot before any action. Do not assume that anything sent earlier "
-        + "reached the Mac or the user. Any earlier approval is void."
-    package static let approvalLine = " An action was waiting for approval when the connection ended. "
-        + "It was not approved. It needs a new request and a new approval."
+    package static let header = Conversation.mark + " The service connection was replaced. "
+        + "Everything from this session follows in order: what the user said, what the assistant answered, "
+        + "each action with its result, and each stop or takeover. The latest request from the user is at the end. "
+        + "Old screenshots, and the look calls that fetched them, are left out. A fresh screenshot follows."
+    package static let cardLine = "A card was open when the connection ended. It closed and its action did not run."
+    package static let arrived = "(The latest request from the user arrived here. It is at the end.)"
+    static func leftOut(_ count: Int) -> String {
+        "The oldest \(count) entries of this session are left out here, because one connection holds a limited amount."
+    }
 
-    /// Ordered text messages: header, uncertain note, open tasks, then user
-    /// requests oldest first. Older requests go first when over budget. The
-    /// header, the uncertain note and the newest request are always kept.
-    package static func build(_ input: SeedInput, maxMessages: Int = maxMessages,
-                              characterBudget: Int = defaultBudget) -> [String] {
-        let head = header + (input.approvalWasOpen ? approvalLine : "")
-        var fixed = [head]
-        if let note = input.uncertain, !note.isEmpty { fixed.append(note) }
-        var latest: String?
-        if let newest = input.requests.last { latest = "Latest request from the user: " + newest }
-
-        var used = fixed.reduce(0) { $0 + $1.count } + (latest?.count ?? 0)
-        var slots = maxMessages - fixed.count - (latest == nil ? 0 : 1)
-
-        var tasks: String?
-        if !input.openTasks.isEmpty, slots > 0 {
-            let full = "Open tasks before the connection ended: " + input.openTasks
-            let room = characterBudget - used
-            if full.count <= room { tasks = full }
-            else if room > 80 { tasks = String(full.prefix(room - 1)) + "…" }
-            if let tasks {
-                used += tasks.count
-                slots -= 1
-            }
+    /// Ordered text parts: header, the conversation oldest first, open tasks, unconfirmed results,
+    /// the present state, then the latest request. Only the oldest entries can be left out.
+    package static func build(_ input: SeedInput, byteLimit: Int = byteLimit) -> [String] {
+        var lines = input.conversation, latest: String?
+        if let index = lines.lastIndex(where:\.request) {
+            latest = "Latest request from the user: " + lines[index].text
+            if index == lines.count - 1 { lines.removeLast() } else { lines[index] = .init(arrived) }
         }
+        var after = [String]()
+        if !input.openTasks.isEmpty { after.append(input.openTasks) }
+        if let note = input.uncertain, !note.isEmpty { after.append(note) }
+        if input.cardWasOpen { after.append(cardLine) }
+        after += input.state
+        if latest != nil, !input.outcome.isEmpty { after.append("About the latest request, which is at the end: " + input.outcome) }
+        if let latest { after.append(latest) }
 
-        var earlier: [String] = []
-        for request in input.requests.dropLast().reversed() {
-            guard slots > 0 else { break }
-            let message = "Earlier request from the user: " + request
-            guard used + message.count <= characterBudget else { break }
-            earlier.append(message)
-            used += message.count
-            slots -= 1
+        var room = byteLimit - after.reduce(Conversation.size(header) + 200) { $0 + Conversation.size($1) + 40 }
+        var kept = [String]()
+        for line in lines.reversed() {
+            let text = line.request ? "Earlier request from the user: " + line.text : line.text
+            room -= Conversation.size(text) + 40
+            guard room >= 0 else { break }
+            kept.append(text)
         }
-        return fixed + (tasks.map { [$0] } ?? []) + earlier.reversed() + (latest.map { [$0] } ?? [])
+        let missing = lines.count - kept.count
+        return [header] + (missing > 0 ? [leftOut(missing)] : []) + kept.reversed() + after
     }
 }
 

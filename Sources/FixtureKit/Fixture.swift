@@ -106,7 +106,7 @@ public final class Fixture: NSObject, NSTextFieldDelegate, NSTextViewDelegate, N
     private func recordPost(_ method: String) {
         posts += 1
         receipt.stringValue = "Local only · \(posts) posted"
-        emit(["type":"fixture.post","method":method,"count":posts])
+        emit(["type":"fixture.post","method":method,"count":posts,"text":message.stringValue])
     }
 
     private func addButton(_ name: String, _ rect: CGRect) {

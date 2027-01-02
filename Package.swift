@@ -41,6 +41,6 @@ let package = Package(
         .target(name: "FixtureKit"),
         .executableTarget(name: "tandem-fixture", dependencies: ["FixtureKit"]),
         .executableTarget(name: "tandem-spike", dependencies: ["TandemLive", "TandemCapture", "FixtureKit", "TandemCore", "TandemInput"]),
-        .testTarget(name: "TandemLiveTests", dependencies: ["ClockSupport", "TandemLive", "TandemCapture", "TandemSession", "TandemInput", "TandemCore", "TandemMemory"]),
+        .testTarget(name: "TandemLiveTests", dependencies: ["ClockSupport", "TandemApp", "TandemLive", "TandemCapture", "TandemSession", "TandemInput", "TandemCore", "TandemMemory"]),
     ]
 )

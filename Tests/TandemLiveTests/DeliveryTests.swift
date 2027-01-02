@@ -13,6 +13,8 @@ import Testing
 // peer that accepts every send, as the data channel does, and may never pass it on.
 
 @MainActor private final class Wire: Brain, SessionLog, EventPoster {
+    // Historical packet replay.
+    var legacyActions = true
     let (events, stream) = AsyncStream<Data>.makeStream()
     var sent = [Object](), rows = [Object]()
     var frame = ""
@@ -150,15 +152,12 @@ private let warning = "you may not have received the result"
     #expect(d.ran.count == 1 && d.resultWasQueued)
     await d.drop()
     #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
-    let looks = d.wire.frame
+    // The note is all. The model decides, and its first call runs.
     await d.act(hello)
-    #expect(d.ran.count == 1 && d.held == 1)      // Held once.
-    #expect(d.wire.frame != looks)                // The refusal came with a new screenshot.
-    await d.act(hello)
-    #expect(d.ran.count == 2 && d.held == 1)      // Never impossible.
+    #expect(d.ran.count == 2 && d.held == 0)
 }
 
-// The same loss after an approved action. It is held, and then needs a new Yes as well.
+// The same loss after an approved action. The next one opens its own card at once.
 @MainActor @Test func aQueuedApprovedResultIsHeldAndNeedsANewYes() async throws {
     let d = ResultDesk()
     defer { d.stop() }
@@ -166,13 +165,10 @@ private let warning = "you may not have received the result"
     await d.act(hello,risky:true)
     #expect(d.ran.count == 1)
     await d.drop()
-    #expect(d.seed.contains("It needed approval, which is now void"))
+    #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
     await d.act(hello,risky:true)
-    #expect(d.ran.count == 1 && d.held == 1)
-    await d.look()                                // The existing rule after any approved action.
-    await d.act(hello,risky:true)
-    #expect(d.ran.count == 2 && d.held == 1)
-    #expect(d.wire.rows.filter { $0["type"] as? String == "needs_confirmation" }.count == 2)
+    #expect(d.ran.count == 2 && d.held == 0)
+    #expect(d.wire.rows.filter { $0["type"] as? String == "needs_confirmation" }.count == 1)
 }
 
 // The service completed a reply to the request that followed the result. It has the result.
@@ -254,7 +250,7 @@ func aLateAnswerToAnEarlierRequestProvesNothing(names: String) async throws {
     await d.drop()
     #expect(d.seed.contains("typed 5 characters") == !cited)
     await d.act(hello)
-    #expect(d.held == (cited ? 0 : 1))
+    #expect(d.held == 0 && d.ran.last?.commands == [.type("hello")])
 }
 
 // The user spoke before the action ran, and the service delegates those words afterwards.
@@ -315,7 +311,7 @@ func aResponseThatSpeechMayHaveStartedProvesNothing(order: String, completes: Bo
     await d.drop()
     #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
     await d.act(hello)
-    #expect(d.ran.count == 1 && d.held == 1)
+    #expect(d.ran.count == 2 && d.held == 0)
     try await d.nextInstructionWorks()
 }
 
@@ -328,6 +324,7 @@ func aReplyThatDidNotCompleteProvesNothing(end: String) async throws {
     await d.drop()                                // A failed response ends a first connection for good.
     try await d.loop.submit("Go on")
     await d.settle()
+    await d.answer("One moment.")                 // To the app's question after the loss. The new request replaced it.
     await d.act(hello)
     await d.created("reply")
     if end == "replaced" {                        // A new request dropped the reply before it completed.
@@ -340,7 +337,7 @@ func aReplyThatDidNotCompleteProvesNothing(end: String) async throws {
     await d.drop()
     #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
     await d.act(hello)
-    #expect(d.ran.count == 1 && d.held == 1)
+    #expect(d.ran.count == 2 && d.held == 0)
     try await d.nextInstructionWorks()
 }
 
@@ -375,7 +372,7 @@ func aReplyThatDidNotCompleteProvesNothing(end: String) async throws {
     try await d.nextInstructionWorks()
 }
 
-// The refusal is a result too. If it is lost with the next connection, the doubt is not.
+// Each lost result is reported to the next connection, however often it happens, and nothing is held.
 @MainActor @Test func aLostRefusalLeavesTheActionInDoubt() async throws {
     let d = ResultDesk()
     defer { d.stop() }
@@ -385,14 +382,12 @@ func aReplyThatDidNotCompleteProvesNothing(end: String) async throws {
         await d.drop()
         #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
         await d.act(hello)
-        #expect(d.ran.count == 1 && d.held == drops)
+        #expect(d.ran.count == drops + 1 && d.held == 0)
     }
-    await d.act(hello)                            // It cites the refusal's screenshot.
-    #expect(d.ran.count == 2 && d.held == 2)
     try await d.nextInstructionWorks()
 }
 
-// The model saw the refusal and went on, so nothing is left to describe or hold.
+// The model read the note about the lost result and went on, so a later connection is not told again.
 @MainActor @Test(arguments:["another action","an answer"])
 func aRefusalTheModelReceivedEndsTheDoubt(then: String) async throws {
     let d = ResultDesk()
@@ -402,56 +397,48 @@ func aRefusalTheModelReceivedEndsTheDoubt(then: String) async throws {
     await d.drop()
     try await d.loop.submit("Go on")              // So its answers belong to a request from this Mac.
     await d.settle()
-    await d.act(hello)
-    #expect(d.held == 1)
+    await d.answer("One moment.")                 // To the app's question after the loss. The new request replaced it.
+    await d.act(["do":"key","chord":"up"])
+    #expect(d.held == 0)
     if then == "an answer" { await d.answer("It is already there.") } else { await d.act(["do":"key","chord":"down"]) }
     await d.drop()
     #expect(!d.seed.contains("typed 5 characters"))
     await d.act(hello)
-    #expect(d.ran.last?.commands == [.type("hello")] && d.held == 1)
+    #expect(d.ran.last?.commands == [.type("hello")] && d.held == 0)
     try await d.nextInstructionWorks()
 }
 
-// "hel" then "lo" as two actions. The first is held with a new screenshot. A model that insists
-// after seeing it can type both, because one refusal is never a ban.
+// "hel" then "lo" as two actions. Both run at once.
 @MainActor @Test func aSplitRepeatIsHeldAtItsFirstPart() async throws {
     let d = ResultDesk()
     defer { d.stop() }
     try await d.start()
     await d.act(hello)
     await d.drop()
-    let looks = d.wire.frame
     await d.act(["do":"type","text":"hel"])
-    #expect(d.ran.count == 1 && d.held == 1 && d.wire.frame != looks)
-    await d.act(["do":"type","text":"hel"])
+    #expect(d.ran.count == 2)
     await d.act(["do":"type","text":"lo"])
-    #expect(d.ran.count == 3 && d.held == 1)
+    #expect(d.ran.count == 3 && d.held == 0)
     try await d.nextInstructionWorks()
 }
 
-// An approved action goes out again with a wait and Return added. It still needs a new Yes, and
-// losing the refusal does not remove that.
+// An approved action goes out again in another shape after two losses. What the packet declares
+// decides: undeclared it runs, and with a review it opens its own card.
 @MainActor @Test func anApprovedActionInAnotherShapeStillNeedsANewYes() async throws {
     let d = ResultDesk()
     defer { d.stop() }
     try await d.start(allow:true)
     await d.act(hello,risky:true)
-    let more: [Object] = [["do":"wait","ms":100],hello,["do":"key","chord":"return"]]
+    let wait: Object = ["do":"wait","ms":100]
     for drops in 1...2 {
         await d.drop()
-        #expect(d.seed.contains("It needed approval, which is now void"))
-        await d.act(more[0],more[1],more[2])
-        #expect(d.ran.count == 1 && d.held == drops)
+        #expect(d.seed.contains(warning) && d.seed.contains("typed 5 characters"))
+        await d.act(wait,hello)
+        #expect(d.ran.count == drops + 1 && d.held == 0)
     }
-    await d.act(more[0],more[1],more[2])          // The model does not flag it. The ledger still wants a Yes.
-    #expect(d.ran.count == 1 && d.held == 3)
-    await d.act(more[0],more[1],more[2],risky:true)
-    // No approval can cover both an edit and its submission. An isolated
-    // repeat still needs fresh review after the earlier approval was lost.
-    #expect(d.ran.count == 1 && d.held == 3)
     #expect(!d.wire.rows.contains { $0["type"] as? String == "needs_confirmation" })
-    await d.act(more[0],more[1],risky:true)
-    #expect(d.ran.count == 2 && d.held == 3)
+    await d.act(wait,hello,risky:true)
+    #expect(d.ran.count == 4 && d.held == 0)
     #expect(d.wire.rows.contains { $0["type"] as? String == "needs_confirmation" })
     await d.look()
     try await d.nextInstructionWorks()

@@ -8,7 +8,7 @@ plist="$app/Contents/Info.plist"
     print -u2 'Expected a release build of Tandem.'; exit 1
 }
 binary="$app/Contents/MacOS/TandemApp"
-if LC_ALL=C grep -aqE 'TANDEM_TEST_ROOT|OPENAI_API_KEY' "$binary"; then
+if LC_ALL=C grep -aqE 'TANDEM_TEST_ROOT|OPENAI_API_KEY|tandem-rehearsal-confinement|tandem-capture-probe' "$binary"; then
     print -u2 'This app includes development hooks.'; exit 1
 fi
 # Settings navigation must never also queue a desktop permission alert.

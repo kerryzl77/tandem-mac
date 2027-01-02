@@ -15,6 +15,8 @@ import TandemCore
 // the screen samples and the frames are scripted. Nothing reaches a display or a network.
 
 @MainActor private final class WatchPeer: Brain, SessionLog, EventPoster {
+    // Historical packet replay.
+    var legacyActions = true
     let (events, stream) = AsyncStream<Data>.makeStream()
     var rows = [Object](), sent = [Object]()
     var captures = 0
@@ -100,15 +102,17 @@ import TandemCore
         })
         brain.clock = clock
         brain.onAct = loop.onAct
+        brain.onActEnd = loop.onActEnd
         brain.onAnswer = loop.onAnswer
         loop.enableTakeover(brain,bridge:ToolBridge(executor:executor))
         loop.attachTasks(brain)
-        record = { [unowned self] in typed.append($0) }
-        asked = { [unowned self] in prompts += 1 }
-        settling = { [unowned self] in let hook = duringSettle; duringSettle = nil; hook?() }
-        acting = { [unowned self] in let hook = duringAct; duringAct = nil; await hook?() }
+        // A call that is still running when a test ends can outlive this desk.
+        record = { [weak self] in self?.typed.append($0) }
+        asked = { [weak self] in self?.prompts += 1 }
+        settling = { [weak self] in let hook = self?.duringSettle; self?.duringSettle = nil; hook?() }
+        acting = { [weak self] in let hook = self?.duringAct; self?.duringAct = nil; await hook?() }
         let shown = loop.onNotice
-        loop.onNotice = { [unowned self] in notices.append($0); shown?($0) }
+        loop.onNotice = { [weak self] in self?.notices.append($0); shown?($0) }
     }
     func finish() { app.stop(); peer.close(); run?.cancel(); app.detach() }
 
@@ -136,7 +140,14 @@ import TandemCore
     func emit(_ item: Object) { peer.stream.yield(try! JSONSerialization.data(withJSONObject:item)) }
     func settle() async { for _ in 0..<250 { await Task.yield() } }
     func wait(_ done: () -> Bool) async { for _ in 0..<5000 where !done() { await Task.yield() } }
+    // Longer than the wait before Tandem hands spoken words over by itself.
+    func quiet() async { for _ in 0..<60 { clock.advance(.milliseconds(100)); await settle() } }
     var nextReply: Int { replies + 1 }
+    // The status line in the gray box.
+    var label: NSTextField? {
+        app.bubble.views[1].subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden && !$0.isEditable && !$0.stringValue.isEmpty }
+    }
+    var line: String { label?.stringValue ?? "" }
     var panel: String {
         let scroll = app.bubble.views[1].subviews.compactMap { $0 as? NSScrollView }.first
         return ((scroll?.documentView as? NSTextView)?.string ?? "").replacingOccurrences(of:"\n",with:" | ")
@@ -161,12 +172,18 @@ import TandemCore
     // Types through the real executor and takes over after `after` characters.
     func interruptTyping(_ text: String, after: Int) async {
         var down = 0
-        peer.onPosted = { [unowned self] event in
-            if event.kind == .keyDown { down += 1; if down == after { key(.keyDown) } }
+        peer.onPosted = { [weak self] event in
+            if event.kind == .keyDown { down += 1; if down == after { self?.key(.keyDown) } }
         }
         await act(text)
         await wait { loop.paused }
         peer.onPosted = nil
+    }
+    // How many items sent to the model contain these words, as a message or in a result.
+    func told(_ words: String) -> Int {
+        peer.sent.compactMap { $0["item"] as? Object }.filter { item in
+            (((item["content"] ?? item["output"]) as? [Object]) ?? []).contains { ($0["text"] as? String)?.contains(words) == true }
+        }.count
     }
     func reply() {
         replies += 1
@@ -252,6 +269,14 @@ import TandemCore
     func unblock(_ gate: String) async {
         if gate == "approval" { app.bubble.choose(false); await settle() } else { await release() }
         #expect(!loop.paused && !app.decision.pending && !brain.idle)
+    }
+    // B's answer. After a takeover B was sent again, because its response was cut off. Then a reply in text only
+    // brings one reminder, and the reply to that ends B.
+    func finishB(_ gate: String) async {
+        await answer("B is finished.")
+        guard gate == "takeover" else { return }
+        #expect(!brain.idle && wakes == 0)
+        await answer("B is finished.")
     }
 }
 
@@ -388,10 +413,11 @@ func changesWhileBlockedGetOneCheckAfterwards(gate: String) async throws {
     await d.sample(3,times:4)       // and goes away again.
     #expect(d.wakes == 0 && d.peer.captures == blocked)
     await d.unblock(gate)
-    let asked = d.peer.captures
+    var asked = d.peer.captures
     await d.sample(3,times:6)       // B is still open. The watch must not cut in.
     #expect(d.wakes == 0 && d.peer.captures == asked)
-    await d.answer("B is finished.")
+    await d.finishB(gate)
+    asked = d.peer.captures
     try #require(d.brain.idle && d.wakes == 0)
     let sent = d.peer.sent.count
     await d.sample(3)
@@ -399,15 +425,20 @@ func changesWhileBlockedGetOneCheckAfterwards(gate: String) async throws {
     // The model gets the condition and the new frame. Nothing tells it that a change was kept.
     let texts = d.peer.sent[sent...].compactMap { $0["item"] as? Object }.compactMap { $0["content"] as? [Object] }
         .flatMap { $0 }.compactMap { $0["text"] as? String }
-    #expect(texts.contains { $0.contains("Condition: READY appears") && $0.contains("Check the destination on a fresh screen") && $0.contains("Continue unfinished steps within the original goal") })
+    #expect(texts.contains { $0.contains("Condition: READY appears") && $0.contains("The app started this turn and no user spoke") && $0.contains("fresh screenshot") })
     #expect(texts.contains { $0.contains("f_\(asked + 1)") } && !texts.contains { $0.contains("f_\(asked)\"") })
-    // An action on the frame from before the check is refused.
-    await d.call("act",["frame_id":"f_\(asked)","commands":[["do":"type","text":"STALE"]]])
+    // A picture from before the user's takeover is out. One taken since is good, although the check has a newer one.
+    if gate == "takeover" {
+        await d.call("act",["frame_id":"f_\(blocked)","commands":[["do":"type","text":"STALE"]]])
+        #expect(d.typed.isEmpty && d.result.contains("stale_context"),"\(d.result.prefix(300))")
+    }
+    await d.call("act",["frame_id":"f_\(asked)","commands":[["do":"type","text":"EARLIER"]]])
+    #expect(d.typed == ["EARLIER"])
     await d.call("tasks",["op":"wait","id":"t1","condition":"READY appears"])
     await d.answer("Not there yet.")
     #expect(d.panel.contains("B is finished."))
     await d.sample(3,times:60)
-    #expect(d.wakes == 1 && d.typed.isEmpty && d.state == [.waiting])
+    #expect(d.wakes == 1 && d.typed == ["EARLIER"] && d.state == [.waiting])
     // The watch still works: the next change gets its own check, and FINISH is written once.
     await d.sample(4,times:3)
     try #require(d.wakes == 2 && d.brain.hostTurn)
@@ -416,7 +447,7 @@ func changesWhileBlockedGetOneCheckAfterwards(gate: String) async throws {
     await d.answer("Finished. The result is **ready**.")
     #expect(d.panel.contains("Finished. The result is ready."))
     await d.sample(4,times:60)
-    #expect(d.wakes == 2 && d.typed == ["FINISH"] && d.state == [.done])
+    #expect(d.wakes == 2 && d.typed == ["EARLIER","FINISH"] && d.state == [.done])
 }
 
 @MainActor @Test(arguments:["takeover","approval"],["stop","cancel","done","deadline"])
@@ -429,12 +460,18 @@ func aBlockedChangeEndsWithItsWatch(gate: String, end: String) async throws {
     if end == "stop" {
         d.app.bubble.cancel("Stopped")
         await d.settle()
+        if gate == "approval" {
+            // With a card open Stop declines that card only. The next Stop ends the session.
+            #expect(!d.app.decision.pending && d.app.busy)
+            d.app.bubble.cancel("Stopped")
+            await d.settle()
+        }
         #expect(!d.app.busy)
     } else {
         if end == "deadline" { d.clock.advance(.seconds(20)) }
         else { #expect(d.loop.board.handle(["op":end,"id":"t1","result":"Seen by the user"],turn:.user,request:1)["status"] as? String == "ok") }
         await d.unblock(gate)
-        await d.answer("B is finished.")
+        await d.finishB(gate)
         try #require(d.brain.idle)
     }
     let creates = d.peer.creates
@@ -443,7 +480,8 @@ func aBlockedChangeEndsWithItsWatch(gate: String, end: String) async throws {
     #expect(d.state == [["stop":.stopped,"cancel":.cancelled,"done":.done,"deadline":.needsUser][end]!])
 }
 
-// The check runs after a No. It cannot perform the declined action or open a new prompt for it.
+// The check runs after a No. It approves nothing: the model may propose the action again, and that opens a
+// prompt of its own for the user to answer.
 @MainActor @Test func aCheckAfterADeclineApprovesNothing() async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -456,7 +494,10 @@ func aBlockedChangeEndsWithItsWatch(gate: String, end: String) async throws {
     await d.sample(2)
     try #require(d.wakes == 1 && d.brain.hostTurn)
     await d.call("act",["needs_confirmation":true,"frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"DENIED"]]])
-    #expect(d.prompts == 1 && !d.app.decision.pending && d.typed.isEmpty && d.loop.denialStanding)
+    #expect(d.prompts == 2 && d.app.decision.pending && d.typed.isEmpty)
+    d.app.bubble.choose(false)
+    await d.settle()
+    #expect(d.prompts == 2 && !d.app.decision.pending && d.typed.isEmpty && d.loop.denialStanding)
 }
 
 // The user's hands come back before the check is over: before it starts, while it takes its
@@ -477,9 +518,9 @@ func handsReturningKeepTheCheckPending(moment: String) async throws {
         await d.sample(2,times:6)
         #expect(d.wakes == 0)
         await d.release()
-        await d.answer("B is finished.")
+        await d.finishB("takeover")
     } else {
-        await d.answer("B is finished.")
+        await d.finishB("takeover")
         let creates = d.peer.creates
         if moment == "screenshot" { d.duringSettle = { d.key(.keyDown) } }
         await d.sample(2)
@@ -535,7 +576,7 @@ func handsReturningKeepTheCheckPending(moment: String) async throws {
     await d.sample(2,times:4)
     if firstExpires { d.clock.advance(.seconds(20)) }
     await d.unblock("takeover")
-    await d.answer("B is finished.")
+    await d.finishB("takeover")
     await d.sample(2)
     try #require(d.wakes == 1)
     let checked = d.peer.rows.last { $0["type"] as? String == "watch_wake" }?["tasks"] as? [String]
@@ -548,6 +589,79 @@ func handsReturningKeepTheCheckPending(moment: String) async throws {
 }
 
 // In a session configured for standby, hands off alone cannot restart the video stream.
+// Spec 7.1. A build watch and a meeting agenda take turns on the one status line.
+@MainActor @Test func aBuildWatchAndAnAgendaShareTheStatusLine() async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    try await d.watch()
+    #expect(d.line == "Watching · READY appears" && d.label?.toolTip == "Write FINISH 1")
+    let agenda = "Create the agenda for the Thursday meeting in Notes, with the open points from last week first and the owners beside them"
+    await d.ask("Make the meeting agenda")
+    await d.call("tasks",["op":"create","goal":agenda])
+    let tracked = d.line, label = try #require(d.label)
+    #expect(tracked.hasPrefix("Create the agenda") && tracked.hasSuffix("… · +1 more") && label.toolTip == agenda)
+    #expect(label.intrinsicContentSize.width <= label.frame.width)      // The count is not cut off.
+    for (status,shown) in [("Typing the agenda","Typing the agenda"),(nil,"Entering text")] {
+        var during = "", action: Object = ["frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"Agenda"]]]
+        action["status"] = status
+        d.duringAct = { during = d.line }
+        await d.call("act",action)
+        #expect(during == shown && d.line == tracked && d.label?.toolTip == agenda)
+    }
+    await d.call("tasks",["op":"done","id":"t2","result":"The agenda is in Notes"])
+    #expect(d.line == "Watching · READY appears")
+    await d.answer("The agenda is in Notes.")
+    #expect(d.line == "Watching · READY appears" && d.panel == "The agenda is in Notes.")
+    let root = d.app.bubble.views[1], text = try #require(root.subviews.compactMap { $0 as? NSScrollView }.first)
+    let below = try #require(d.label)
+    #expect(!text.isHidden && !text.frame.intersects(below.frame) && root.bounds.contains(text.frame))
+    d.app.stop()
+    #expect(d.line.isEmpty && !root.subviews.contains { $0.toolTip == "Write FINISH 1" })
+}
+
+// Spec 7.2. The watch has its own note beside the user's agenda. Once the user closes or rewords that note, later
+// checks run and leave it so, also after the user corrects the watch itself.
+@MainActor @Test(arguments:["close","edit"],[false,true])
+func aBuildNoteStaysAsTheUserLeftIt(route: String,corrected: Bool) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    try await d.watch()
+    let tool = try #require(d.brain.appTool)
+    var cards: [String] { d.app.bubble.scratchpad(.status)?.map(\.text) ?? [] }
+    func check(_ screen: UInt32) async throws {
+        let before = d.wakes
+        for _ in 0..<60 where d.wakes == before { await d.sample(screen) }
+        try #require(d.wakes == before + 1 && d.brain.hostTurn && !d.brain.idle)
+    }
+    await d.ask("Pin the meeting agenda")
+    #expect(tool("show_text",#"{"text":"Agenda"}"#,true)["status"] as? String == "ok")
+    await d.answer("Pinned.")
+    try await check(2)
+    let note = try #require(tool("show_text",#"{"text":"Build: 3 of 5"}"#,false)["id"] as? String)
+    await d.answer("Updated.")
+    try await check(3)
+    #expect(tool("show_text",#"{"text":"Build: 4 of 5"}"#,false)["id"] as? String == note)
+    #expect(cards == ["Agenda","Build: 4 of 5"])
+    await d.answer("Updated.")
+    await d.ask(route == "close" ? "Close the build note" : "Reword the build note")
+    let done = route == "close" ? tool("pinned_text",#"{"op":"dismiss","id":"\#(note)"}"#,true)
+        : tool("show_text",#"{"id":"\#(note)","text":"My words"}"#,true)
+    let left = route == "close" ? ["Agenda"] : ["Agenda","My words"]
+    #expect(done["status"] as? String == "ok" && cards == left)
+    if corrected {
+        await d.call("tasks",["op":"revise","id":"t1","goal":"Write FINISH for Claude Code"])
+        await d.call("tasks",["op":"wait","id":"t1","condition":"READY appears"])
+    }
+    await d.answer("Done.")
+    #expect(!d.app.bubble.editing && d.typed.isEmpty)       // Nothing was typed or clicked in another app.
+    try await check(4)
+    #expect(tool("show_text",#"{"text":"Build: 5 of 5"}"#,false)["status"] as? String == "failed")
+    #expect(cards == left && d.state == [.waiting] && d.wakes == 3)
+    await d.answer("Checked.")
+    d.app.stop()
+    #expect(cards.isEmpty)
+}
+
 @MainActor @Test func anIdleWatchStaysOnStandbyUntilWorkArrives() async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -569,7 +683,7 @@ func handsReturningKeepTheCheckPending(moment: String) async throws {
     #expect(d.typed == ["NEXT"] && d.state == [.waiting])
 }
 
-// A touch during approval dismisses the card. Silence cannot approve it or restart the check.
+// A touch during approval dismisses the card. It approves nothing, and the model looks again when the hands are still.
 @MainActor @Test func aWatchAwaitingApprovalCannotResumeOnQuiet() async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -583,10 +697,12 @@ func handsReturningKeepTheCheckPending(moment: String) async throws {
     await d.sample(3,times:4)
     #expect(d.app.decision.pending && d.wakes == 1 && d.peer.captures == frames && d.typed.isEmpty)
     d.takeOver()
+    #expect(d.loop.paused && !d.app.decision.pending && d.peer.creates == creates && d.peer.captures == frames)
+    // The approval is gone and nothing was typed. When the hands are still the model gets one fresh look.
     await d.release()
-    await d.sample(3,times:8)
-    #expect(d.loop.paused && !d.app.decision.pending)
-    #expect(d.wakes == 1 && d.peer.creates == creates && d.peer.captures == frames && d.typed.isEmpty)
+    #expect(!d.loop.paused && !d.app.decision.pending && d.prompts == 1)
+    #expect(d.wakes == 1 && d.peer.creates == creates + 1 && d.peer.captures == frames + 1 && d.typed.isEmpty)
+    await d.answer("You took over. Nothing was typed.")
     await d.ask("Write NEXT.")
     await d.act("NEXT")
     await d.answer("Verified.")
@@ -776,6 +892,7 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
         await loop.pump(changed:false,now:clock.now)
         #expect(wakes == 0)                     // The recheck of the current request goes first.
         await answer("r2")
+        await answer("r3")                      // To its one reminder: it was open when the connection ended.
     }
     if quietWatch {
         try #require(loop.resume(control:.quiet))
@@ -814,22 +931,19 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
         #expect(d.typed == ["FINISH"] && d.state == [.waiting] && d.notices.isEmpty)
         return
     }
-    #expect(d.typed.isEmpty && d.state == [.needsUser])
-    #expect(d.result.contains("The time limit for t1 passed before this action. Nothing was done."))
-    #expect(d.notices == ["Stopped watching: Write FINISH 1"])
-    // Asking again, or calling it done, changes nothing.
-    await d.act("FINISH")
+    // The limit ends the watch. It refuses neither the action nor the report about it.
+    #expect(d.typed == ["FINISH"])
     await d.call("tasks",["op":"done","id":"t1","result":"FINISH written"])
-    #expect(d.result.contains("handed back to the user") && d.typed.isEmpty && d.state == [.needsUser])
-    await d.answer("The time limit passed, so I did not write it.")
+    #expect(d.state == [.done])
+    await d.answer("Written.")
     try #require(d.brain.idle)
     await d.sample(2,times:10)
-    #expect(d.wakes == 1 && d.notices.count == 1)
+    #expect(d.wakes == 1)
     // The next instruction is the user's and works as usual.
     await d.ask("Write NEXT.")
     await d.act("NEXT")
     await d.answer("Written.")
-    #expect(d.typed == ["NEXT"] && d.brain.idle)
+    #expect(d.typed == ["FINISH","NEXT"] && d.brain.idle)
 }
 
 @MainActor @Test func aBatchThatBeganInTimeFinishesAndCounts() async throws {
@@ -841,16 +955,16 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
     await d.act("FINISH")
     #expect(d.typed == ["FINISH"] && d.state == [.waiting])
     await d.call("tasks",["op":"done","id":"t1","result":"FINISH written"])
-    // The effect is recorded. A late host claim still needs the user to verify the result.
-    #expect(d.state == [.needsUser] && d.result.contains("handed back to the user"))
+    // The effect and the late report are both recorded.
+    #expect(d.state == [.done])
     await d.act("MORE")
-    #expect(d.typed == ["FINISH"] && d.result.contains("The time limit for t1 passed"))
-    await d.answer("I typed FINISH. The limit passed before I could verify it.")
+    #expect(d.typed == ["FINISH","MORE"])
+    await d.answer("I typed FINISH.")
     await d.sample(2,times:10)
-    #expect(d.state == [.needsUser] && d.notices.count == 1)
+    #expect(d.state == [.done])
 }
 
-// The old check cannot authorize a retry. A fresh check can finish the remaining task.
+// One watch passing its limit holds neither task.
 @MainActor @Test(arguments:[true,false]) func oneExpiredTaskDoesNotStopTheOther(expires: Bool) async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -860,24 +974,20 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
     if expires {
         d.clock.advance(.seconds(20))
         await d.act("SECOND")
-        #expect(d.typed.isEmpty && d.state == [.needsUser,.waiting])
-        #expect(d.result.contains("The time limit for t1 passed before this action."))
-        await d.act("SECOND")
         await d.call("tasks",["op":"done","id":"t1","result":"Late claim"])
-        #expect(d.typed.isEmpty && d.state == [.needsUser,.waiting])
-        await d.answer("The first task expired.")
-        await d.sample(2,times:10)
-        try #require(d.targets == [["t1","t2"],["t2"]] && d.brain.hostTurn)
+        #expect(d.typed == ["SECOND"] && d.state == [.done,.waiting])
     } else {
         await d.act("FIRST")
         await d.call("tasks",["op":"done","id":"t1","result":"FIRST written"])
     }
-    await d.act("SECOND")
+    if !expires { await d.act("SECOND") }
     #expect(d.typed.last == "SECOND" && d.typed.count == (expires ? 1 : 2))
     await d.call("tasks",["op":"done","id":"t2","result":"SECOND written"])
-    #expect(d.state == [expires ? .needsUser : .done,.done])
+    #expect(d.state == [.done,.done])
 }
 
+// The limit ends the watch. A report that comes later is the model's and is recorded as such. The report
+// itself types nothing and starts no further check.
 @MainActor @Test func aLateCompletionBeforeAnyActionIsRefused() async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -885,7 +995,10 @@ func aPendingChangeSurvivesADroppedConnection(when: String) async throws {
     try await d.check()
     d.clock.advance(.seconds(20))
     await d.call("tasks",["op":"done","id":"t1","result":"Late claim"])
-    #expect(d.state == [.needsUser] && d.typed.isEmpty && d.notices.count == 1)
+    #expect(d.state == [.done] && d.typed.isEmpty,"\(d.state) \(d.notices) \(d.result)")
+    await d.answer("Late claim.")
+    await d.sample(2,times:10)
+    #expect(d.wakes == 1 && d.state == [.done] && d.typed.isEmpty)
 }
 
 @MainActor @Test(arguments:["approved","user"]) func theUsersOwnWordOutlastsTheLimit(by: String) async throws {
@@ -1024,8 +1137,8 @@ func interruptedWatchEditStaysWithItsGoal(next: String) async throws {
     if next == "revise" || next == "expire" { #expect(notes().isEmpty); return }
     let note = try #require(notes().first)
     #expect(notes().count == 1 && note["previous_request"] == nil)
-    #expect(note["typed_count"] as? Int == 3 && note["typed_tail"] as? String == "FIN")
-    #expect(!d.peer.rows.contains { ($0["takeover"] as? Object)?["typed_tail"] != nil })
+    #expect(note["typed_count"] as? Int == 3 && note["typed_text"] as? String == "FIN")
+    #expect(!d.peer.rows.contains { ($0["takeover"] as? Object)?["typed_text"] != nil })
 }
 
 // The user asks for something else while a check is running, or just after it ended.
@@ -1040,11 +1153,28 @@ func aRequestDuringACheckLeavesTheCheckOwed(request: String) async throws {
         await d.answer("Not there yet.")        // The scheduler has not run since.
         await d.ask("What time is it?")
     case "speaks":
-        d.duringAct = { while !Task.isCancelled { await Task.yield() } }
+        // Speech ends nothing. The check's action goes on, and the words get one turn of their own.
+        d.loop.attachRequests(d.brain)
+        var released = false
+        d.duringAct = { while !released, !Task.isCancelled { await Task.yield() } }
         await d.act("FINISH")
+        let creates = d.peer.creates, requests = d.loop.requests
         d.emit(["type":"session.input_transcript.delta","delta":"what time is it"])
         await d.settle()
-        try #require(d.peer.rows.contains { $0["type"] as? String == "speech_interruption" })
+        #expect(d.brain.hostTurn && d.typed.isEmpty && d.peer.creates == creates)
+        #expect(!d.peer.rows.contains { $0["type"] as? String == "interrupted_call" })
+        released = true
+        await d.settle()
+        #expect(d.typed == ["FINISH"] && d.peer.creates == creates + 1)
+        #expect(d.told("what time is it") == 1)
+        d.reply()
+        await d.settle()
+        d.emit(["type":"response.output_text.done","text":"It is noon."])
+        d.emit(["type":"response.completed"])
+        await d.settle()
+        #expect(d.loop.requests == requests + ["what time is it"],"\(d.loop.requests)")
+        await d.quiet()
+        #expect(d.peer.creates == creates + 1 && d.brain.idle && d.panel.contains("It is noon."))
     default:
         // The model may already have looked and said that it is still waiting.
         if request == "answered" { await d.call("tasks",["op":"wait","id":"t1","condition":"READY appears"]) }
@@ -1056,7 +1186,7 @@ func aRequestDuringACheckLeavesTheCheckOwed(request: String) async throws {
         await d.call("tasks",["op":"revise","id":"t1","goal":"Write AMBER"])
         await d.call("tasks",["op":"wait","id":"t1","condition":"AMBER appears"])
     }
-    await d.answer("It is noon.")
+    if request != "speaks" { await d.answer("It is noon.") }
     try #require(d.brain.idle && d.wakes == 1)
     let typed = d.typed, owed = request == "other" || request == "speaks"
     await d.sample(2,times:8)
@@ -1084,7 +1214,7 @@ func speechAfterAWatchActionGetsItsOwnTurn(expired: Bool, early: Bool) async thr
     try #require(d.brain.hostTurn)
     if expired { d.clock.advance(.seconds(20)) }
     await d.act("FINISH")
-    let prior = expired ? [] : ["FINISH"]
+    let prior = ["FINISH"]
     try #require(d.typed == prior && d.brain.hostTurn)
     let requests = d.loop.requests
     func delegate() {
@@ -1094,15 +1224,19 @@ func speechAfterAWatchActionGetsItsOwnTurn(expired: Bool, early: Bool) async thr
     d.emit(["type":"session.input_transcript.delta","delta":"Also write"])
     d.emit(["type":"session.input_transcript.delta","delta":" HELLO"])
     await d.settle()
-    #expect(!d.brain.hostTurn && d.loop.requests == requests + ["Also write HELLO"])
-    #expect(d.brain.currentRequest == "Also write HELLO")
     if !early {
+        // Speech ends nothing. The check goes on until Live hands the words over.
+        #expect(d.brain.hostTurn && d.loop.requests == requests)
         await d.call("tasks",["op":"create","goal":"Text seen on screen"])
         #expect(d.state.count == 1)
         delegate()
+        await d.settle()
     }
+    #expect(!d.brain.hostTurn && d.loop.requests == requests + ["Also write HELLO"],"\(d.loop.requests)")
+    #expect(d.brain.currentRequest == "Also write HELLO")
     await d.call("tasks",["op":"create","goal":"Write HELLO"])
-    #expect(d.state == [expired ? .needsUser : .waiting, .active])
+    // The check went on past the watch's own time limit, so the watch now needs the user.
+    #expect(d.state == [expired && !early ? .needsUser : .waiting, .active])
     if early {
         // The old continuation follows the new delegation this time.
         await d.call("tasks",["op":"create","goal":"Text seen on screen"])
@@ -1124,7 +1258,8 @@ func speechAfterAWatchActionGetsItsOwnTurn(expired: Bool, early: Bool) async thr
 
 // The user speaks while a check's reply is still coming, and Live announces the response for
 // those words before that reply has ended. What still arrives without a name is the old
-// reply's. It cannot close a watch, answer, or end the turn in place of the user's response.
+// reply's. It cannot close a watch or end the turn in place of the user's response. What it says
+// is the check's own news: it is shown as such, and the user's answer still comes.
 @MainActor @Test(.serialized, arguments:["early","late"],["done","create","answer"])
 func anOldCheckReplyCannotStandInForSpokenWords(order: String, old: String) async throws {
     let d = WatchDesk()
@@ -1149,19 +1284,42 @@ func anOldCheckReplyCannotStandInForSpokenWords(order: String, old: String) asyn
     }
     d.emit(["type":"response.completed"])
     await d.settle()
-    #expect(d.state == [.waiting] && answers == ["Watching."])
+    let news = old == "answer" ? ["FINISH is written."] : []
+    #expect(d.state == [.waiting] && answers == ["Watching."] + news,"\(answers)")
     // The user's own response now begins and is carried out.
     d.emit(["type":"response.created","response":["id":"voice1"]])
     await d.bare("act",["frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"HELLO"]]],id:"v1")
     d.emit(["type":"response.completed"])
     await d.settle()
     await d.answer("HELLO is written.")
-    #expect(d.typed == ["FINISH","HELLO"] && answers == ["Watching.","HELLO is written."])
+    #expect(d.typed == ["FINISH","HELLO"] && answers == ["Watching."] + news + ["HELLO is written."],"\(answers)")
     #expect(d.loop.requests.last == "Also write HELLO")
     await d.ask("Write NEXT.")
     await d.act("NEXT")
     await d.answer("Written.")
     #expect(d.typed == ["FINISH","HELLO","NEXT"] && d.state == [.waiting])
+}
+
+// The user asks while the request of a check is on its way. The check's reply was asked about the watch, so whatever it
+// says, the user's words still get a request.
+@MainActor @Test(arguments:["silent","still waiting"])
+func aCheckDoesNotSwallowARequest(reply: String) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    d.loop.attachRequests(d.brain)
+    try await d.watch()
+    try await d.check()
+    let creates = d.peer.creates
+    d.emit(["type":"session.input_transcript.delta","delta":"What time is it?"]); await d.settle()
+    d.reply()
+    if reply != "silent" { d.emit(["type":"response.output_text.done","text":"Still waiting."]) }
+    d.emit(["type":"response.completed"]); await d.settle()
+    await d.quiet()
+    #expect(d.peer.creates == creates + 1 && d.told("The user's words: What time is it?") == 1)
+    await d.answer("It is noon.")
+    #expect(d.panel.contains("It is noon.") && d.state == [.waiting],"\(d.panel)")
+    await d.quiet()
+    #expect(d.peer.creates == creates + 1)
 }
 
 // A request got a reply with no words and no action, so the panel still says it is working.
@@ -1213,7 +1371,7 @@ func aRequestWithNoAnswerIsRecheckedAfterATouch(watching: Bool) async throws {
     d.clock.advance(.seconds(10))
     await d.sample(2,times:6)
     try #require(d.targets == [["t1"],["t1","t2"]])
-    #expect(d.notes.count == 1 && d.notes.first?["typed_tail"] as? String == "FIN" && d.notes.first?["previous_request"] == nil)
+    #expect(d.notes.count == 1 && d.notes.first?["typed_text"] as? String == "FIN" && d.notes.first?["previous_request"] == nil)
     await d.act("ISH")
     await d.call("tasks",["op":"done","id":"t1","result":"FINISH written"])
     await d.call("tasks",["op":"wait","id":"t2","condition":"PAID"])
@@ -1344,16 +1502,44 @@ func leadingMarksStayWithTheirWords(moment: String, speech: (parts: [String], wo
     d.clock.advance(.seconds(3))
     for part in speech.parts { d.emit(["type":"session.input_transcript.delta","delta":part]) }
     await d.settle()
-    #expect(!d.brain.hostTurn && d.brain.currentRequest == speech.words)
-    #expect(d.loop.requests == requests + [speech.words])
-    if moment != "answered" { d.reply(); d.emit(["type":"response.completed"]); await d.settle() }   // The check's own.
+    if moment != "answered" {
+        // Speech ends nothing. The check goes on, and its own reply comes first.
+        #expect(d.brain.hostTurn && d.loop.requests == requests)
+        d.reply(); d.emit(["type":"response.completed"]); await d.settle()
+    }
     d.emit(["type":"session.delegation.created","delegation":["response_id":"r\(d.nextReply)"]])
+    await d.settle()
+    #expect(!d.brain.hostTurn && d.brain.currentRequest == speech.words,"\(d.brain.currentRequest)")
+    #expect(d.loop.requests == requests + [speech.words],"\(d.loop.requests)")
     await d.act("SPOKEN")
     await d.answer("Done.")
     await d.ask("Write NEXT.")
     await d.act("NEXT")
     await d.answer("Written.")
     #expect(d.typed == typed + ["SPOKEN","NEXT"])
+}
+
+// A lone mark after an answer, or while a typed request is answered, opens no request. The next check still runs.
+@MainActor @Test(.serialized, arguments:["nothing","after the answer","typed request running"],[0,3000])
+func aLoneMarkStopsNoWatch(when: String, later: Int) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    d.loop.attachRequests(d.brain)
+    try await d.watch()
+    await d.ask("What time is it?")
+    func mark() async {
+        for _ in 0..<(later/100) { d.clock.advance(.milliseconds(100)); await d.settle() }
+        d.emit(["type":"session.input_transcript.delta","delta":"."]); await d.settle()
+    }
+    if when == "typed request running" {
+        d.reply(); await mark()
+        d.emit(["type":"response.output_text.done","text":"Noon."]); d.emit(["type":"response.completed"]); await d.settle()
+    } else { await d.answer("Noon."); if when != "nothing" { await mark() } }
+    await d.quiet()
+    let before = d.wakes
+    #expect(d.brain.idle && !d.loop.requests.contains("."),"\(d.loop.requests)")
+    await d.sample(2,times:6)
+    #expect(d.wakes == before + 1 && d.brain.hostTurn)
 }
 
 // A session that can replace its connection, driven through the app's own takeover and quiet rules.
@@ -1372,17 +1558,18 @@ func leadingMarksStayWithTheirWords(moment: String, speech: (parts: [String], wo
         loop.clock = clock
         app.attach(loop,executor:executor,voice:true)
         let shown = loop.onAnswer
-        loop.onAnswer = { [unowned self] in answers.append($0); shown?($0) }
-        run = Task { [unowned self] in
-            try await loop.sustain(renew:true) { [unowned self] seed in
+        loop.onAnswer = { [weak self] in self?.answers.append($0); shown?($0) }
+        run = Task { [weak self, loop, clock, executor] in
+            try await loop.sustain(renew:true) { [weak self] seed in
+                guard let self else { throw CancellationError() }
                 if refusals > 0 { refusals -= 1; throw Failure("Could not connect") }
-                let peer = WatchPeer(), loop = loop
+                let peer = WatchPeer()
                 peers.append(peer)
                 let brain = LiveBrain(transport:peer,log:peer,settle:{ try loop.checkInput(); return true },capture:peer.shot,
-                    execute:{ [unowned self] act,approved in
+                    execute:{ [weak self] act,approved in
                         try loop.checkInput()
                         if let held = loop.guardEffect(act,approved:approved) { return held }
-                        for case .type(let text)? in act.commands { typed.append(text) }
+                        for case .type(let text)? in act.commands { self?.typed.append(text) }
                         loop.effectFinished(BatchResult([.ok]))
                         return BatchResult([.ok])
                     },confirm:{ _ in false })
@@ -1626,6 +1813,66 @@ func onlyTheUserStopsAWatch(from: String) async throws {
 #if DEBUG
 // MARK: Audit of the follow-up
 
+// A typed request runs an action, and then its turn ends without words or is never answered. The panel
+// leaves the action and standby starts as usual. A long action and an open card keep their phase.
+@MainActor @Test(arguments:["empty","unanswered","long action","card"])
+func aTurnThatEndsWithoutWordsLeavesTheAction(how: String) async throws {
+    let d = WatchDesk()
+    defer { d.finish() }
+    try await d.watch()
+    d.app.limits = .timed
+    await d.ask("Write NEXT.")
+    var released = false
+    if how == "long action" { d.duringAct = { while !released, !Task.isCancelled { await Task.yield() } } }
+    if how == "card" {
+        await d.call("act",["needs_confirmation":true,"frame_id":"f_\(d.peer.captures)","commands":[["do":"type","text":"NEXT"]]])
+        try #require(d.app.decision.pending)
+        d.clock.advance(.seconds(10))
+        await d.settle()
+        #expect(d.app.decision.pending && !d.loop.onStandby && d.panel.contains("Approve test action?"))
+        d.app.bubble.choose(true)
+        await d.settle()
+        #expect(d.typed == ["NEXT"])
+        return
+    }
+    await d.act("NEXT")
+    switch how {
+    case "empty": d.reply(); d.emit(["type":"response.completed"]); await d.settle()
+    case "unanswered": for _ in 0..<2 { d.clock.advance(.seconds(20)); await d.settle() }
+    default:
+        let shown = d.panel
+        d.clock.advance(.seconds(70))
+        await d.settle()
+        #expect(d.typed.isEmpty && d.panel == shown && !d.loop.onStandby)
+        released = true
+        await d.settle()
+        #expect(d.typed == ["NEXT"])
+        return
+    }
+    #expect(d.typed == ["NEXT"] && !d.loop.responseInFlight && !d.loop.onStandby)
+    d.clock.advance(.seconds(60))
+    await d.wait { d.loop.onStandby }
+    #expect(d.loop.onStandby && d.app.busy && d.panel.contains("standby"))
+}
+
+// The app lets go of a session once its call has returned. A timer of the old connection can still
+// finish one step after that. It ends as cancelled. Before December 31 this read a freed session.
+@MainActor @Test func aStepAfterTheSessionIsGoneEndsAsCancelled() async throws {
+    let peer = WatchPeer(), executor = TandemInput.Executor(testSink:peer)
+    let brain = LiveBrain(transport:peer,log:peer,capture:peer.shot,execute:{ _,_ in BatchResult([]) },confirm:{ _ in false })
+    weak var gone: Loop?
+    do {
+        let loop = Loop(executor:executor,log:peer)
+        loop.settings.observeChange = true
+        loop.enableObservation(brain)
+        gone = loop
+        #expect(gone != nil)
+    }
+    try #require(gone == nil)
+    let observe = try #require(brain.observe)
+    await #expect(throws:CancellationError.self) { _ = try await observe(100,nil) }
+}
+
 // Marks are held back only at the start of a turn inside a check. After words they stay where
 // they were said, and outside a check a lone mark is heard exactly as before.
 @MainActor @Test(.serialized, arguments:["after words","no check","comma"])
@@ -1649,7 +1896,7 @@ func marksElsewhereAreLeftAlone(when: String) async throws {
     case "no check":
         say(["-"])
         await d.settle()
-        #expect(d.brain.currentRequest == "-" && d.panel.contains("Working on your request"))
+        #expect(d.loop.requests == requests && d.brain.idle)       // A mark alone is no request. It waits for its words.
         say(["5"])
         await d.settle()
         #expect(d.brain.currentRequest == "-5" && d.loop.requests == requests + ["-5"])
@@ -1668,8 +1915,8 @@ func marksElsewhereAreLeftAlone(when: String) async throws {
     #expect(d.typed == ["SPOKEN","NEXT"])
 }
 
-// The user says "stop" while a check's reply is open. The reply is cancelled for the words and
-// then asks to stop, before the words have been taken up. That is the user's stop.
+// The user says "stop" while a check's reply is open, and that reply calls stop. Nothing was
+// running, so stop says so and the model has the turn. The watch stays, and the words arrive once.
 @MainActor @Test func aSpokenStopEndsACutOffCheck() async throws {
     let d = WatchDesk()
     defer { d.finish() }
@@ -1680,13 +1927,21 @@ func marksElsewhereAreLeftAlone(when: String) async throws {
     try await d.watch()
     try await d.check()
     d.reply(); await d.settle()
-    let id = "r\(d.nextReply - 1)"
+    let id = "r\(d.nextReply - 1)", creates = d.peer.creates, requests = d.loop.requests
     d.emit(["type":"session.input_transcript.delta","delta":"stop"])
     d.emit(["type":"response.output_item.done","response_id":id,
             "item":["type":"function_call","name":"stop","call_id":"halt","arguments":"{}"]])
     d.emit(["type":"response.completed","response":["id":id]])
     await d.settle()
-    #expect(answers.last == "Stopped by request" && d.panel.contains("Stopped by request"))
+    #expect(d.output("halt").contains("stopped") && d.peer.creates == creates + 1)
+    await d.answer("Okay, stopped.")
+    #expect(answers.last == "Okay, stopped." && d.panel.contains("Okay, stopped."))
+    #expect(d.loop.requests == requests + ["stop"],"\(d.loop.requests)")
+    await d.quiet()
+    let handed = d.peer.texts.filter { $0.contains("The user's words: stop") }.count
+    #expect(handed <= 1 && d.peer.creates == creates + 1 + handed)
+    if handed == 1 { await d.answer("Okay, stopped.") }
+    #expect(d.loop.requests == requests + ["stop"] && d.brain.idle,"\(d.loop.requests)")
     await d.ask("Write NEXT.")
     await d.act("NEXT")
     await d.answer("Written.")
@@ -1721,20 +1976,22 @@ func wordsReadAheadOfTheirTurn(kind: String) async throws {
         try #require(d.brain.hostTurn)          // The words have been read and not yet taken up.
         released = true
         await d.settle()
-        #expect(d.brain.currentRequest == "5%" && d.loop.requests == requests + ["5%"])
+        #expect(d.typed == ["FINISH"] && d.told("5%") == 1)
     } else {
         d.emit(["type":"session.input_transcript.delta","delta":"stop"])
         d.emit(["type":"response.output_item.done","response_id":id,
                 "item":["type":"function_call","name":"stop","call_id":"halt","arguments":"{}"]])
         await d.settle()
-        try #require(d.brain.hostTurn)
-        #expect(answers.last == "Stopped by request")
+        try #require(d.brain.hostTurn && d.output("halt").isEmpty)      // Answered when the running action has ended.
         released = true
         await d.settle()
-        #expect(d.panel.contains("Stopped by request"))
+        #expect(d.output("halt").contains("stopped"))
     }
     d.emit(["type":"response.completed","response":["id":id]])
     await d.settle()
+    await d.answer("Okay.")
+    let words = kind == "percent" ? "5%" : "stop"
+    #expect(answers.last == "Okay." && d.loop.requests == requests + [words],"\(d.loop.requests)")
     let typed = d.typed
     await d.ask("Write NEXT.")
     await d.act("NEXT")
@@ -1758,6 +2015,7 @@ func wordsReadAheadOfTheirTurn(kind: String) async throws {
     await d.release()
     try #require(!d.loop.paused)
     await d.answer("The title is REPORT.")
+    await d.answer("The title is REPORT.")      // The announced response was dropped, so one reminder came.
     for _ in 0..<25 { d.clock.advance(.seconds(1)); await d.settle() }
     try #require(d.brain.idle)
     d.takeOver()

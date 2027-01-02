@@ -111,9 +111,12 @@ import Testing
     c.bubble.render(.idle,"Stopped")
     c.bubble.show()
     #expect(!c.panel.isVisible)
-    // A deliberate open brings it back, with the close control hidden again.
+    // A deliberate open brings it back. With no session running the close control stays visible,
+    // and a running one hides it again.
     c.bubble.show(focus:true)
-    #expect(c.panel.isVisible && close.isHidden)
+    #expect(c.panel.isVisible && !close.isHidden)
+    c.bubble.render(.listening,nil,active:true,microphoneMuted:false)
+    #expect(close.isHidden)
 }
 
 @MainActor @Test func squareStopsAndLeavesTheComposerOpen() throws {
@@ -138,9 +141,11 @@ import Testing
     c.bubble.answer = { answers.append($0) }
     c.bubble.send = { sent.append($0) }
     c.bubble.render(.waiting,"Send?",confirming:true,active:true,microphoneMuted:false)
-    #expect(Set(c.visible.map(\.title)) == ["Yes","No","Muted","Stop"])
-    let mic = try #require(c.button("Microphone off during confirmation"))
-    #expect(!mic.isHidden && !mic.isEnabled)
+    #expect(Set(c.visible.map(\.title)) == ["Yes","No","Mute","Stop"])
+    let mic = try #require(c.button("Microphone on"))
+    #expect(!mic.isHidden && !mic.isEnabled && mic.toolTip == "Microphone on")
+    c.bubble.showMicrophone(muted:true,confirming:true)
+    #expect(mic.toolTip == "Microphone muted" && mic.accessibilityLabel() == "Microphone muted")
     #expect(!c.shown("Speak to Tandem"))
     c.bubble.choose(true)
     c.bubble.choose(false)

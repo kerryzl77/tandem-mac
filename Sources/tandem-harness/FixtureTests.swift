@@ -15,6 +15,7 @@ final class FixtureTests {
     var mapping: Mapping!
     var bridge: ToolBridge!
     var sequence = 0
+    var beforeEvent: ((OSEvent) throws -> Void)?
 
     init(pid: pid_t, log: URL) throws {
         self.pid = pid
@@ -73,10 +74,11 @@ final class FixtureTests {
         mapping = Mapping(shotW: Int(w * scale), shotH: Int(h * scale),
             display: DisplayGeometry(id: CGMainDisplayID(), x: x, y: y, widthPt: w, heightPt: h, scale: scale))
         try guardTarget()
-        bridge = ToolBridge(executor: input, sendLike: { _ in false }) { [unowned self] event in
+        bridge = ToolBridge(executor: input, validate: { [unowned self] event in
+            try beforeEvent?(event)
             if let x = event.x, let y = event.y { try guardTarget(CGPoint(x: x, y: y)) }
             else { try guardTarget() }
-        }
+        })
         print("Fixture PID \(pid), \(scale)x, \(mapping.shotW) × \(mapping.shotH)")
     }
 
@@ -136,6 +138,7 @@ final class FixtureTests {
         else { throw CheckFailure("Scroll did not change row \(first)") }
         print("PASS scroll, row \(first) -> \(last)")
         try await takeover()
+        try await paste()
         try await escape()
         try await textEdit()
     }
@@ -161,6 +164,58 @@ final class FixtureTests {
         print("PASS takeover, 3 interrupted/user_input, 0 events posted by batch")
     }
 
+    // Long text and paragraphs go in as a real paste. It uses the clipboard of the machine, so only a hosted one runs this.
+    private func paste() async throws {
+        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else { return print("SKIP paste, hosted machine only") }
+        let board = NSPasteboard.general, marker = "clipboard of the user"
+        func clipboardIsBack() throws {
+            guard board.string(forType: .string) == marker else { throw CheckFailure("Clipboard: \(board.string(forType: .string) ?? "empty")") }
+        }
+        let text = String(repeating: "The sky was blue. ", count: 6) + "\n\nNine birds went to sleep."
+        board.clearContents()
+        board.setString(marker, forType: .string)
+        var typed = input.postedCharacters
+        try await success([target("area"), ["do": "key", "chord": "cmd+a"], ["do": "type", "text": text]])
+        guard input.postedCharacters - typed == text.count else {
+            throw CheckFailure("Paste counted \(input.postedCharacters - typed) of \(text.count) characters")
+        }
+        guard try latest("area")?["text"] as? String == text else { throw CheckFailure("Pasted: \(try latest("area") ?? [:])") }
+        try clipboardIsBack()
+        print("PASS paste, two paragraphs arrived once, \(text.count) characters counted once, clipboard back")
+
+        // The user moves the mouse as soon as the paste is out. The Return behind it must not run.
+        typed = input.postedCharacters
+        let posted = input.postedCount
+        var moved = false
+        beforeEvent = { [unowned self] event in
+            guard !moved, event.kind == .keyUp, event.key == "v" else { return }
+            moved = true
+            let p = CGPoint(x: mapping.display.x + 100, y: mapping.display.y + 70)
+            try guardTarget(p)
+            guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)
+            else { throw CheckFailure("Cannot create untagged mouse move") }
+            move.setIntegerValueField(.eventSourceUserData, value: 0)
+            move.post(tap: .cghidEventTap)
+        }
+        defer { beforeEvent = nil }
+        let result = try await batch([["do": "type", "text": text], ["do": "key", "chord": "return"]])
+        let events = input.postedCount - posted
+        try await success([["do": "wait", "ms": 125]])
+        guard moved, result.results.count == 2, result.results[1] == .interrupted, input.postedCharacters - typed == text.count, events <= 4,
+              input.postedCount - posted == events, input.heldCount == 0
+        else { throw CheckFailure("Cut-off paste: \(result), counted \(input.postedCharacters - typed) of \(text.count), \(events) events") }
+        // The app reads the clipboard after the cut. It must find the draft there, never the user's earlier copy.
+        var shown = ""
+        for _ in 0..<3 where shown != text + text {
+            shown = try latest("area")?["text"] as? String ?? ""
+            if shown != text + text { try await success([["do": "wait", "ms": 20]]) }
+        }
+        guard shown == text + text else { throw CheckFailure("After the cut the field reads: \(shown.dropFirst(text.count))") }
+        try await success([["do": "wait", "ms": 700]])
+        try clipboardIsBack()
+        print("PASS cut-off paste \(result.results[0].status), arrived whole, no Return, \(events) events, counted once, clipboard back")
+    }
+
     private func escape() async throws {
         try await success([target("field")])
         let before = input.postedCount
@@ -181,7 +236,13 @@ final class FixtureTests {
             }
             return start
         }
-        let result = try await batch([["do": "type", "text": String(repeating: "a", count: 12000)]])
+        // The bridge pastes a text this long in one step. Keystrokes in progress are what Escape must cut off here.
+        let whole = 12000, typed = input.postedCharacters
+        var cutOff = false
+        do {
+            try await input.execute(.type(String(repeating: "a", count: whole)), mapping: mapping, ticket: input.generation,
+                                    validate: { [unowned self] _ in try guardTarget() })
+        } catch { cutOff = error as? InputFailure == .interrupted }
         let ended = ProcessInfo.processInfo.systemUptime
         let start = try await stimulus.value
         for _ in 0..<50 where input.stopReason == nil { try await Task.sleep(for: .milliseconds(1)) }
@@ -189,9 +250,9 @@ final class FixtureTests {
         let stopped = (ProcessInfo.processInfo.systemUptime - start) * 1000
         let final = input.postedCount
         try await Task.sleep(for: .milliseconds(70))
-        guard result.results == [.interrupted], input.stopReason == "Esc pressed twice",
+        guard cutOff, input.postedCharacters > typed, input.postedCharacters - typed < whole, input.stopReason == "Esc pressed twice",
               elapsed >= 0, elapsed <= 50, stopped <= 50, input.heldCount == 0, final == input.postedCount
-        else { throw CheckFailure("Esc: \(result), cancel \(elapsed) ms, stop \(stopped) ms, reason \(input.stopReason ?? "none")") }
+        else { throw CheckFailure("Esc: cut off \(cutOff) after \(input.postedCharacters - typed) characters, cancel \(elapsed) ms, stop \(stopped) ms, reason \(input.stopReason ?? "none")") }
         print("PASS Esc twice, type cancelled in \(elapsed) ms, stop observed by \(stopped) ms, \(final-before) type events, 0 held")
     }
 

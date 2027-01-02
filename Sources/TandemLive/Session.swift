@@ -7,10 +7,20 @@ public enum TransportLink: Sendable { case up, wavering, down }
 
 @MainActor
 public protocol Brain {
+    // Only archived traces predate the effect contract. Live connections
+    // require an effect, including when a packet uses an obsolete field.
+    var legacyActions: Bool { get }
+    var link: TransportLink { get }
     var events: AsyncStream<Data> { get }
     func connect(key: String) async throws
     func send(_ event: Object) throws
     func close()
+}
+
+// Finite playback transports have no live connection to monitor.
+extension Brain {
+    public var legacyActions: Bool { false }
+    public var link: TransportLink { .up }
 }
 
 private final class Channel: NSObject, LKRTCDataChannelDelegate {
@@ -23,26 +33,8 @@ private final class Channel: NSObject, LKRTCDataChannelDelegate {
     }
 }
 
-// WebRTC can return the same cached report more than once. Re-reading a quiet
-// sample must not extend the time it counts as evidence that the mic is live.
-struct ReviewSamples {
-    private var timestamp: Double?
-    private var duration: Double?
-    mutating func fresh(_ level: Double, timestamp: Double, duration: Double?) -> Double? {
-        guard (0...1).contains(level), timestamp.isFinite,
-              self.timestamp.map({ timestamp > $0 }) ?? true else { return nil }
-        if let duration {
-            guard duration.isFinite, self.duration.map({ duration > $0 }) ?? true else { return nil }
-            self.duration = duration
-        }
-        self.timestamp = timestamp
-        return level
-    }
-}
-
 @MainActor
 public final class Session: Brain {
-    private var reviewSamples = ReviewSamples()
     private let model: Model
     private let log: any SessionLog
     private let configurationOverride: Object?
@@ -180,19 +172,6 @@ public final class Session: Brain {
         for track in peer.receivers.compactMap(\.track) where track.kind == "audio" {
             track.isEnabled = output
         }
-    }
-
-    // Read the existing outgoing track. A user can interrupt the review before
-    // the network transcript arrives. Never open a second microphone here.
-    public func inputLevel() async -> Double? {
-        let report = await peer.statistics()
-        for row in report.statistics.values where row.type == "media-source" {
-            if let level = row.values["audioLevel"] as? NSNumber {
-                return reviewSamples.fresh(level.doubleValue, timestamp:row.timestamp_us,
-                    duration:(row.values["totalSamplesDuration"] as? NSNumber)?.doubleValue)
-            }
-        }
-        return nil
     }
 
     public func logStats() async {

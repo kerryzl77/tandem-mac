@@ -48,12 +48,37 @@ public final class Executor {
     private let lock = NSLock()
     private var held: [OSEvent] = []
     private var arbiter = InputArbiter()
+    #if DEBUG
+    package private(set) var confinement: Confinement?
+    /// One way for the life of this executor. Only the poster that checks each event accepts it.
+    package func confine(_ confinement: Confinement) {
+        self.confinement = confinement
+        guard let poster = poster as? CGEventPoster else { stop("Input cannot be confined"); return }
+        poster.confinement = confinement
+    }
+    #endif
     private let target: pid_t?
     private let newApplicationInstance: Bool
     public private(set) var openedApplication: NSRunningApplication?
     private var busy = false
     public private(set) var postedCount = 0
     package private(set) var activations = 0
+    // Presses of an action the user approved, without modifiers. Command going down
+    // before a prevented Return sent nothing. The bridge sets `approving` around its input.
+    package var approving = false
+    package private(set) var approvedPresses = 0
+    package var approvedPressRan = false        // The press of the last approved card is over. The app clears it at each card.
+    // Set by the app: the Mac slept after the user's answer, and it has not reported yet that it is awake.
+    package var sleptSinceCard: () -> Bool = { false }, dozing: () -> Bool = { false }
+    package var sleptBeforePress = false        // The last act ended for that reason, before its press.
+    private var awake: CheckedContinuation<Void,Never>?
+    package func macIsAwake() { awake?.resume(); awake = nil }
+    // Returns when the Mac is awake. Stop, the user's hands and a lost connection end it at once.
+    package func untilAwake(_ ticket: UInt64) async {
+        guard awake == nil, dozing(), (try? check(ticket)) != nil else { return }
+        await withTaskCancellationHandler { await withCheckedContinuation { awake = $0 } }
+            onCancel: { Task { @MainActor in self.macIsAwake() } }
+    }
     // Count completed graphemes on their final key-down, even if the matching
     // key-up is delivered by releaseAll. Posting does not prove insertion.
     public private(set) var postedCharacters = 0
@@ -93,10 +118,17 @@ public final class Executor {
 
     /// While a terminal decision is pending only y, n and Return are
     /// consumed by the prompt. All other input still invalidates tickets.
-    public var awaitingDecision = false
+    public var awaitingDecision = false {
+        didSet {
+            if awaitingDecision && !oldValue { reviewEscapePressed = false }
+            if !awaitingDecision && !reviewingAction { reviewOpen = false }
+        }
+    }
     // A nonactivating control panel can receive input while the executor is idle.
     // A test boundary can pin launches to a previously isolated process.
     public var pinnedLaunch: ((String) throws -> NSRunningApplication?)?
+    // Stands in for the workspace of a synthetic sink. A failed launch throws, as the real one does.
+    package var testLaunch: ((String) async throws -> NSRunningApplication?)?
     public var panelInput: ((ObservedInput) -> Bool)?
 
     // ScreenCaptureKit displayTime uses the mach clock. Stamp the observation
@@ -109,14 +141,58 @@ public final class Executor {
     }
 
     public func observe(_ input: ObservedInput) {
-        guard !input.isOurs else { return }
+        _ = consumeReviewEscape(input)
+    }
+
+    // Bridge opens the panel. Loop retains the decision through the target
+    // recheck, where Escape must still veto an approval that just resolved.
+    package var reviewingAction = false {
+        didSet {
+            if reviewingAction {
+                reviewEscapePressed = false
+                reviewOpen = true
+            } else if !awaitingDecision { reviewOpen = false }
+        }
+    }
+    package private(set) var reviewEscapePressed = false
+    package private(set) var reviewOpen = false {
+        didSet { updateEscapeTap() }
+    }
+    private var consumedEscapeDown = false {
+        didSet { updateEscapeTap() }
+    }
+    var needsEscapeTap: Bool { consumedEscapeDown || (reviewOpen && panelInput != nil) }
+    private func updateEscapeTap() {
+        tap?.setReviewKeys(needsEscapeTap)
+    }
+
+    func ownsReviewKey(_ input: ObservedInput) -> Bool {
+        guard !input.isOurs, input.keyCode == Keys.escapeKeyCode else { return false }
+        if input.kind == .keyUp || input.repeated { return consumedEscapeDown }
+        return input.kind == .keyDown && reviewOpen && panelInput != nil
+    }
+
+    // Preserve the panel and takeover paths for every event. Only an Escape
+    // handled by the active review belongs to Tandem instead of the front app.
+    func consumeReviewEscape(_ input: ObservedInput) -> Bool {
+        guard !input.isOurs else { return false }
         lastInputTime = mach_absolute_time()
-        if let panelInput {
-            if panelInput(input) { return }
-        } else if awaitingDecision, input.kind == .keyDown || input.kind == .keyUp,
-           let code = input.keyCode, [16, 45, 36].contains(code) { return }
-        arbiter.observe(input)
-        releaseAll()
+        let active = reviewOpen
+        let handled = panelInput?(input) ?? false
+        if !handled {
+            if panelInput == nil, awaitingDecision, input.kind == .keyDown || input.kind == .keyUp,
+               let code = input.keyCode, [16,45,36].contains(code) { return false }
+            arbiter.observe(input)
+            releaseAll()
+        }
+        guard input.keyCode == Keys.escapeKeyCode else { return false }
+        if input.kind == .keyDown, !input.repeated {
+            consumedEscapeDown = active && handled
+            if consumedEscapeDown { reviewEscapePressed = true }
+        }
+        let consumed = consumedEscapeDown
+        if input.kind == .keyUp { consumedEscapeDown = false }
+        return consumed
     }
 
     public func stop(_ reason: String = "Stopped") {
@@ -130,6 +206,7 @@ public final class Executor {
     }
 
     private func releaseAll() {
+        macIsAwake()        // Whoever ends the input also ends the time spent on its result.
         let releases = lock.withLock {
             let releases = held.reversed().compactMap(\.release)
             held.removeAll()
@@ -147,7 +224,10 @@ public final class Executor {
     private func post(_ event: OSEvent) throws {
         try poster.post(event)
         postedCount += 1
-        if event.kind == .mouseDown || event.kind == .keyDown { activations += 1 }
+        if event.kind == .mouseDown || event.kind == .keyDown {
+            activations += 1
+            if approving, event.kind == .mouseDown || !Keys.isModifier(event.key ?? "") { approvedPresses += 1 }
+        }
         lock.withLock {
             switch event.kind {
             case .keyDown, .mouseDown: held.append(event)
@@ -158,13 +238,24 @@ public final class Executor {
         }
     }
 
-    // Paste only into a verified editor. Use the normal tap, secure-input
+    // Use the normal tap, secure-input
     // checks, scope validation and release path for every event in the chord.
-    // False means no paste event was dispatched. Once dispatch starts, a
-    // failure must surface to the caller without typing a second copy.
+    // False means no paste event was dispatched. True means that it was, whether or not the
+    // field can be read, so the caller never types a second copy.
+    private var cutOffPaste: LiteralPaste?
     package func paste(_ text: String, mapping: Mapping, ticket: UInt64,
                        validate: @MainActor (OSEvent) throws -> Void,
                        matches: @MainActor () -> Bool) async throws -> Bool {
+        #if DEBUG
+        // A paste reads the user's clipboard and puts the text there for a moment. If the process ended in
+        // that moment, the user's content would be gone. In a rehearsal the caller types the text instead.
+        if confinement != nil {
+            guard !text.contains(where:\.isNewline) else {
+                throw InputFailure.unavailable("Paragraph breaks are not available in this rehearsal. No text was inserted. Type it as one paragraph.")
+            }
+            return false
+        }
+        #endif
         guard !busy, tap != nil else { throw InputFailure.stale }
         try check(ticket)
         try Self.preflight()
@@ -173,26 +264,41 @@ public final class Executor {
         interruptedText = ""
         defer { releaseAll(); busy = false }
         let plan = try EventPlanner.plan(.key(["cmd","v"]),mapping:mapping)
+        cutOffPaste?.restore()
+        cutOffPaste = nil
         guard let paste = LiteralPaste(text,board:.general) else { return false }
-        defer { paste.restore() }
+        let before = postedCharacters
+        var over = false
+        defer {
+            // Cut off after V, the app may not have read the clipboard yet and would insert the user's earlier
+            // copy. The stop takes effect now. Only the clipboard comes back later, or when the next paste begins.
+            if !over, postedCharacters > before {
+                cutOffPaste = paste
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for:.milliseconds(600))
+                    paste.restore()
+                    if self?.cutOffPaste === paste { self?.cutOffPaste = nil }     // Keep no copy of the user's clipboard.
+                }
+            } else { paste.restore() }
+        }
+        // The paste counts as sent once V went down, also when the chord is cut off after it.
+        // The caller reports what the field shows.
         try await dispatch(plan,ticket:ticket,validate:{ event in
             guard paste.current else { throw InputFailure.stale }
             try validate(event)
-        })
+        },pasting:text.count)
         let deadline = ContinuousClock.now + .milliseconds(600)
         repeat {
             try await Task.sleep(for:.milliseconds(20))
             try check(ticket)
-            if matches() {
-                postedCharacters += text.count
-                return true
-            }
+            if matches() { break }
         } while .now < deadline
-        throw InputFailure.unavailable("Paste dispatched. Could not verify the whole draft. Inspect the editor before continuing. Do not retype the whole draft.")
+        over = true
+        return true
     }
 
     public func execute(_ command: Command, mapping: Mapping, ticket: UInt64,
-                        validate: @MainActor (OSEvent) throws -> Void = { _ in }) async throws {
+                        validate: @MainActor (OSEvent) async throws -> Void = { _ in }) async throws {
         guard !busy else { throw InputFailure.unavailable("Executor is busy") }
         busy = true
         interruptedText = ""
@@ -205,12 +311,17 @@ public final class Executor {
         }
     }
 
+    package func isInFront(_ name: String) -> Bool { usesDesktop && AppLaunch.isInFront(name) }
+
     private func perform(_ command: Command, mapping: Mapping, ticket: UInt64,
-                         validate: @MainActor (OSEvent) throws -> Void) async throws {
+                         validate: @MainActor (OSEvent) async throws -> Void) async throws {
         try check(ticket)
         if tap != nil { try Self.preflight() }
+        #if DEBUG
+        try confinement?.admit(command)
+        #endif
         if case .openApp(let name) = command {
-            guard tap != nil else { throw InputFailure.unavailable("No workspace in tests") }
+            guard tap != nil || testLaunch != nil else { throw InputFailure.unavailable("No workspace in tests") }
             try await open(name, ticket: ticket)
             return
         }
@@ -229,7 +340,8 @@ public final class Executor {
     }
 
     private func dispatch(_ plan: [OSEvent], ticket: UInt64,
-                          validate: @MainActor (OSEvent) throws -> Void, typing: Character? = nil) async throws {
+                          validate: @MainActor (OSEvent) async throws -> Void, typing: Character? = nil,
+                          pasting: Int = 0) async throws {
         for (index,e) in plan.enumerated() {
             try check(ticket)
             if e.kind == .sleep, tap == nil {
@@ -250,9 +362,10 @@ public final class Executor {
             if tap != nil, e.kind == .keyDown && IsSecureEventInputEnabled() {
                 throw InputFailure.protectedField
             }
-            try validate(e)
+            try await validate(e)
             try check(ticket)
             try post(e)
+            if e.kind == .keyDown, e.key == "v" { postedCharacters += pasting }
             if let typing, e.kind == .keyDown, index == plan.count - 2 {
                 postedCharacters += 1
                 interruptedText.append(typing)
@@ -279,6 +392,10 @@ public final class Executor {
             throw InputFailure.unavailable("Expected an application name")
         }
         openedApplication = nil
+        if tap == nil, let testLaunch {
+            openedApplication = try await testLaunch(name)
+            return try check(ticket)
+        }
         if let pinned = try pinnedLaunch?(name) {
             guard pinned.isActive, !pinned.isTerminated else { throw InputFailure.stale }
             openedApplication = pinned

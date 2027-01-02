@@ -15,6 +15,67 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var latest: CVPixelBuffer?
     private var displayTime: UInt64?
     private var failure: String?
+#if DEBUG || CAPTURE_PROBE
+    // Observations of the unchanged product path, and two places where a test run can refuse to go on.
+    struct Reading {
+        var cutoff:UInt64 = 0, held:UInt64?, image:CVPixelBuffer?, time:UInt64?, sample:CMSampleBuffer?
+        var done:UInt64 = 0, latest:(CVPixelBuffer,UInt64)?, error:String?
+    }
+    @MainActor package var probe: CaptureProbe.Gate?
+    @MainActor package static var probeWindows = [UInt32:pid_t]()     // Used by the standalone copy only
+    @MainActor private var probeFiltered = [UInt32]()
+    @MainActor private var stillSample: CMSampleBuffer?
+    @MainActor var probeFilter: SCContentFilter? { source?.0 }
+    private var firstFrame: (CVPixelBuffer,UInt64,CMSampleBuffer)?
+    private var stopCode: String?
+    @MainActor private var probeAsked = false       // This stream is starting or has started.
+    private func note(_ buffer:CVPixelBuffer, _ time:UInt64?, _ sample:CMSampleBuffer) {
+        lock.withLock { if let time, firstFrame == nil { firstFrame = (buffer,time,sample) } }
+    }
+    func probeFirst() -> (CVPixelBuffer,UInt64,CMSampleBuffer)? { lock.withLock { firstFrame } }
+    static func probeMatches(_ pixels:Data, stride:Int, current:CVPixelBuffer, at bounds:CGRect, mapping:Mapping) -> Bool {
+        let rect = CaptureProbe.windowRect(bounds,mapping)
+        guard !rect.isEmpty, CVPixelBufferGetPixelFormatType(current) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(current) == mapping.shotW, CVPixelBufferGetHeight(current) == mapping.shotH,
+              CVPixelBufferLockBaseAddress(current,.readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(current,.readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(current) else { return false }
+        return pixels.withUnsafeBytes { bytes in
+            (Int(rect.minY)..<Int(rect.maxY)).allSatisfy { y in
+                memcmp(bytes.baseAddress! + y*stride + Int(rect.minX)*4,
+                       base + y*CVPixelBufferGetBytesPerRow(current) + Int(rect.minX)*4,Int(rect.width)*4) == 0
+            }
+        }
+    }
+    // Asks the system to stop in this turn, then drops every held image.
+    // The answer is false if the system reports that the stop failed. A stream that never
+    // started cannot stop either, and has nothing to stop.
+    @MainActor func probeStop(_ done:@escaping CaptureProbe.Answer) {
+        lock.withLock { firstFrame = nil; latest = nil; displayTime = nil }
+        stillSample = nil
+        guard let stream else { done(true); return }
+        let asked = probeAsked
+        stream.stopCapture { error in
+            let stopped = error == nil || !asked
+            Task { @MainActor in done(stopped) }
+        }
+    }
+    // The same order as refresh(after:mach_absolute_time()), with nothing between
+    // the cutoff and the request except the product's own locked time check.
+    @MainActor func reading() async -> Reading {
+        var r = Reading()
+        r.cutoff = mach_absolute_time()
+        r.held = lock.withLock { displayTime }
+        do { (r.image,r.time) = try await freshSample() } catch { r.error = CaptureProbe.code(error) }
+        r.done = mach_absolute_time()
+        r.sample = stillSample; stillSample = nil
+        lock.withLock {
+            if let latest, let displayTime { r.latest = (latest,displayTime) }
+            if failure != nil { r.error = stopCode ?? "0:1" }
+        }
+        return r
+    }
+#endif
     @MainActor private var stream: SCStream?
     @MainActor private var source: (SCContentFilter, SCStreamConfiguration)?
     private let context = CIContext()
@@ -23,6 +84,8 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     #if DEBUG
     // A local receiver trial shares only the selected offline process.
     @MainActor package var receiverPID: pid_t?
+    // A confined rehearsal shares only its listed windows. See Confinement.
+    @MainActor package var confinement: Confinement?
     #endif
 
     @MainActor public func start(windowID: CGWindowID? = nil) async throws {
@@ -33,10 +96,18 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do { try await operation() }
         catch is CancellationError { throw CancellationError() }
         catch let error as CaptureFailure { throw error }
-        catch { throw SessionIssue.captureStart }
+        catch {
+            #if DEBUG
+            if error is Confinement.Refusal { throw error }
+            #endif
+            throw SessionIssue.captureStart
+        }
     }
 
     @MainActor private func startStream(windowID: CGWindowID?) async throws {
+        #if DEBUG
+        try confinement?.checkCapture()
+        #endif
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         if let windowID {
@@ -53,7 +124,14 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 return SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
             }
             #if DEBUG
-            if let receiverPID {
+            if let confinement {
+                let listed = try confinement.capturable(content.windows.map {
+                    .init(number:$0.windowID,pid:$0.owningApplication?.processID ?? 0,layer:$0.windowLayer)
+                })
+                filter = SCContentFilter(display:display,including:content.windows.filter { listed.contains($0.windowID) })
+                probeFiltered = content.windows.map(\.windowID).filter(listed.contains)
+                if #available(macOS 14.2,*) { filter.includeMenuBar = false }
+            } else if let receiverPID {
                 guard let receiver = content.applications.first(where: {
                     $0.processID == receiverPID && $0.bundleIdentifier == "dev.tandem.localreceiver"
                 }) else { throw CaptureFailure("The local receiver is unavailable") }
@@ -73,11 +151,24 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.ignoreShadowsSingleWindow = true
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        #if DEBUG
+        // A window attached to a listed one is still a window the list does not name.
+        if confinement != nil, #available(macOS 14.2,*) { config.includeChildWindows = false }
+        #endif
         source = (filter,config)
+        #if DEBUG || CAPTURE_PROBE
+        try probe?(.filter(windows:probeFiltered))
+        #endif
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         self.stream = stream
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tandem.frames"))
+        #if DEBUG || CAPTURE_PROBE
+        try probe?(.start)
+        probeAsked = true
+        do { try await stream.startCapture() } catch { probeAsked = false; throw error }
+        #else
         try await stream.startCapture()
+        #endif
         for _ in 0..<100 {
             if lock.withLock({ latest != nil }) { return }
             try await Task.sleep(for: .milliseconds(20))
@@ -86,6 +177,9 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        #if DEBUG || CAPTURE_PROBE
+        lock.withLock { stopCode = CaptureProbe.code(error) }
+        #endif
         lock.withLock { failure = error.localizedDescription }
     }
 
@@ -95,6 +189,9 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             box.first?[.status] as? Int == SCFrameStatus.complete.rawValue,
             let buffer = sample.imageBuffer else { return }
         let time = (box.first?[.displayTime] as? NSNumber)?.uint64Value
+        #if DEBUG || CAPTURE_PROBE
+        note(buffer,time,sample)
+        #endif
         receive(buffer,time:time)
     }
 
@@ -115,10 +212,20 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     #if DEBUG
-    @MainActor var snapshot: (() -> (CVPixelBuffer, UInt64?))?
+    // Tests only: the one-shot picture, and the state that a started or ended stream leaves.
+    @MainActor var snapshot: (() -> (CVPixelBuffer, UInt64?))?, noStill = false
+    @MainActor func begin(_ layout: [DisplayGeometry], width: Int = 1024, height: Int = 640) {
+        self.layout = layout
+        self.width = width
+        self.height = height
+        lock.withLock { latest = nil; displayTime = nil; failure = nil }
+    }
+    func fail(_ reason: String) { lock.withLock { failure = reason } }
     #endif
     @MainActor private func freshSample() async throws -> (CVPixelBuffer, UInt64?) {
         #if DEBUG
+        try confinement?.checkCapture()
+        if noStill { throw SessionIssue.noFreshFrame }
         if let snapshot { return snapshot() }
         #endif
         guard let (filter, config) = source else { throw SessionIssue.noFreshFrame }
@@ -130,6 +237,9 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         catch { throw SessionIssue.noFreshFrame }
         guard let image = sample.imageBuffer, CVPixelBufferGetWidth(image) == width,
               CVPixelBufferGetHeight(image) == height else { throw SessionIssue.noFreshFrame }
+        #if DEBUG || CAPTURE_PROBE
+        stillSample = sample
+        #endif
         return (image,SnapshotClock.time(sample))
     }
 
@@ -138,30 +248,73 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let (image,time) = try await freshSample()
         try lock.withLock {
             if Self.newer(displayTime,than:release) { return }
-            guard let time, time > release else { throw SessionIssue.staleTimestamp }
-            latest = image
-            displayTime = time
+            // The newest picture there is, also when it is too old for the caller.
+            if let time, Self.newer(time,than:displayTime ?? 0) { latest = image; displayTime = time }
+            guard Self.newer(time,than:release) else { throw SessionIssue.staleTimestamp }
         }
     }
 
-    private func latestBuffer() throws -> CVPixelBuffer {
+    // Tandem's own input ended at this moment, or the Mac woke. A picture displayed earlier says so.
+    private var inputEnd: UInt64?
+    @MainActor package func inputEnded() { lock.withLock { inputEnd = mach_absolute_time() } }
+    // A screen that shows no change sends no picture. One still shows it as it is now. If none can be had, the
+    // picture at hand goes out with its note.
+    @MainActor package func catchUp() async throws {
+        guard let end = lock.withLock({ failure == nil && latest != nil ? inputEnd : nil }) else { return }
+        do { try await refresh(after:end) } catch is SessionIssue {}
+    }
+    @MainActor package private(set) var note: String?
+    @MainActor package var permitted: () -> Bool = { CGPreflightScreenCaptureAccess() }
+
+    // Why there is no new picture while the stream still delivers. Nil: the capture itself has ended.
+    @MainActor package func missing(_ error: Error) -> String? {
+        guard error is CaptureFailure || error is SessionIssue, lock.withLock({ failure == nil }), permitted() else { return nil }
+        return String(describing:error)
+    }
+
+    #if DEBUG
+    // Every image leaves through buffer or jpeg. A lost list also drops the held frame and the stream.
+    @MainActor private func confinedFrame() throws {
+        guard let confinement else { return }
+        do { try confinement.checkCapture() }
+        catch {
+            source = nil
+            lock.withLock { latest = nil; displayTime = nil }
+            if let stream { self.stream = nil; Task { try? await stream.stopCapture() } }
+            throw error
+        }
+    }
+    #endif
+
+    private func latestBuffer() throws -> CVPixelBuffer { try newest().0 }
+    // The picture, and whether it was displayed before Tandem's last input ended.
+    private func newest() throws -> (CVPixelBuffer, Bool) {
         try lock.withLock {
             if let failure { throw CaptureFailure(failure) }
             guard let latest else { throw CaptureFailure("Missing screen frame") }
-            return latest
+            return (latest,inputEnd.map { !Self.newer(displayTime,than:$0) } ?? false)
         }
     }
 
     @MainActor private var layout: [DisplayGeometry] = []
+    @MainActor package var displays: () -> [DisplayGeometry] = Displays.all
     @MainActor private var serial = 0
     @MainActor var settled: [UInt32]?                         // Last quiet sample, until a screenshot.
     @MainActor package private(set) var reference: [UInt32]?  // The last screenshot, if it was settled.
 
     /// A restricted run may reveal only an approved rectangle of the main
     /// display. An empty rectangle blacks out both media paths.
-    @MainActor public func buffer(region: CGRect? = nil) throws -> CVPixelBuffer {
-        guard layout.isEmpty || layout == Displays.all() else { throw SessionIssue.displayChanged }
-        let raw = try latestBuffer()
+    @MainActor public func buffer(region: CGRect? = nil) throws -> CVPixelBuffer { try current(region).0 }
+    @MainActor private func current(_ region: CGRect?) throws -> (CVPixelBuffer, Bool) {
+        #if DEBUG
+        try confinedFrame()
+        #endif
+        guard layout.isEmpty || layout == displays() else { throw SessionIssue.displayChanged }
+        let (image,earlier) = try newest()
+        return (try masked(image,region:region),earlier)
+    }
+
+    @MainActor private func masked(_ raw: CVPixelBuffer, region: CGRect?) throws -> CVPixelBuffer {
         guard let region else { return raw }
         var output: CVPixelBuffer?
         guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &output) == 0,
@@ -177,27 +330,33 @@ public final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     @MainActor public func shot(bridge: ToolBridge, region: CGRect? = nil) throws -> (FrameRecord, Data, Int) {
-        let buffer = try buffer(region: region)
+        let (buffer, earlier) = try current(region)
         guard let display = layout.first else { throw CaptureFailure("Main display capture required") }
         let mapping = Mapping(shotW: width, shotH: height, display: display)
         serial += 1
-        let record = FrameRecord(id: FrameRecord.name(serial), mapping: mapping, layout: layout,
-                                 front: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        let record = FrameRecord(id: FrameRecord.name(serial), mapping: mapping, layout: layout)
         let mark = bridge.lastClick.flatMap { mapping.toShot($0.x, $0.y) }.map { CGPoint(x: $0.x, y: $0.y) }
-        // Compare the original pixels, ignoring the diagnostic overlay.
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        var hash = Hasher()
-        hash.combine(bytes: UnsafeRawBufferPointer(start: CVPixelBufferGetBaseAddress(buffer),
-                                                   count: CVPixelBufferGetBytesPerRow(buffer) * height))
-        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         let data = try encode(buffer, mark)
         reference = settled == nil ? nil : shown(Self.sample(buffer))
+        note = earlier ? "No change of the screen has arrived since the last input finished." : nil
         bridge.record(record)
-        return (record, data, hash.finalize())
+        return (record, data, try Self.hash(buffer))
+    }
+
+    private static func hash(_ buffer:CVPixelBuffer) throws -> Int {
+        guard CVPixelBufferLockBaseAddress(buffer,.readOnly) == kCVReturnSuccess else { throw SessionIssue.recheck }
+        defer { CVPixelBufferUnlockBaseAddress(buffer,.readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw SessionIssue.recheck }
+        var hash = Hasher()
+        hash.combine(bytes:UnsafeRawBufferPointer(start:base,count:CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer)))
+        return hash.finalize()
     }
 
     @MainActor public func jpeg(crosshair: CGPoint? = nil) throws -> Data {
-        try encode(latestBuffer(), crosshair)
+        #if DEBUG
+        try confinedFrame()
+        #endif
+        return try encode(latestBuffer(), crosshair)
     }
 
     private func encode(_ buffer: CVPixelBuffer, _ mark: CGPoint?) throws -> Data {
@@ -341,6 +500,22 @@ extension Capture {
     @MainActor func shown(_ pixels: [UInt32]) -> [UInt32]? {
         defer { settled = nil }
         return settled.flatMap { QuietFrames.differ($0,pixels) ? nil : pixels }
+    }
+
+    // Ordinary input needs a frame displayed after execution, even when
+    // the stream is idle. A repaint is a hint for the next decision. Neither
+    // changed nor unchanged pixels establish that the receiver acted.
+    @MainActor package func afterAction(region: CGRect?) async throws -> Bool {
+        settled = nil
+        try Task.checkCancellation()
+        let finished = mach_absolute_time()
+        let before = try fingerprint(region:region)
+        try await refresh(after:finished)
+        try Task.checkCancellation()
+        let current = try fingerprint(region:region)
+        guard !Self.differs(before,current) else { return false }
+        settled = current
+        return true
     }
 
     @MainActor public func settle(region: CGRect?) async throws -> Bool {

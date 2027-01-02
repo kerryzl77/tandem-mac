@@ -55,35 +55,6 @@ struct SessionState {
     }
 }
 
-@MainActor final class ReviewAudio {
-    private var lastSample: ContinuousClock.Instant?
-    private(set) var interrupted = false
-
-    func observe(_ level: Double, started: ContinuousClock.Instant, decision: Decision) {
-        lastSample = started
-        if level >= 0.035 {
-            interrupted = true
-            decision.resolve(false,source:.voice)
-        }
-    }
-
-    func quiet(at now: ContinuousClock.Instant) -> Bool {
-        !interrupted && lastSample.map { now - $0 < .milliseconds(300) } == true
-    }
-
-    // Keep the same decision open through the next microphone reading. A quiet
-    // reading requested before zero cannot cover speech at the end of the countdown.
-    func quietThroughDeadline(clock: any SessionClock) async -> Bool {
-        let end = clock.now
-        guard quiet(at:end) else { return false }
-        while !interrupted && !Task.isCancelled && clock.now - end < .milliseconds(200) {
-            if let lastSample, lastSample >= end { return true }
-            do { try await clock.sleep(until:clock.now + .milliseconds(10)) } catch { return false }
-        }
-        return false
-    }
-}
-
 @MainActor final class Decision {
     private let clock: any SessionClock
     init(clock: any SessionClock = SystemSessionClock()) { self.clock = clock }
@@ -94,19 +65,39 @@ struct SessionState {
     static let seconds = 5
     static let explicitSeconds = 15
     static let explicitHint = "Yes or No  ·  Expires in \(explicitSeconds)s"
-    enum Source: String { case countdown, tab, button, typed, voice, escape, timeout, interrupted }
+    enum Source: String { case countdown, tab, button, typed, escape, timeout, interrupted }
     private(set) var source: Source = .interrupted
     private(set) var expired = false
     private var timed = false
-    private var generation = 0
+    private(set) var generation = 0     // One for each card.
+    // The Mac slept during the countdown. Its timer is over and nothing can approve this card any more.
+    // It closes when the Mac is awake, or earlier by the user's or the model's stop. A Yes or No card stays open.
+    private var asleep = false
+    private var sleptBefore = Duration.zero
+    private(set) var dozing = false     // From the notice of sleep to the notice of waking.
+    // The Mac slept since this card began to count, or since the user's Yes. An answer given before that no longer
+    // allows a press. The clocks tell sleep from a timer that fires late on a busy Mac. Two readings are a moment
+    // apart, so a difference under a second says nothing.
+    var overslept: Bool { (timed || !pending) && (asleep || clock.slept - sleptBefore >= .seconds(1)) }
+    func systemWillSleep() {
+        dozing = true
+        guard timed || !pending else { return }
+        asleep = true
+        timer?.cancel()
+    }
+    func systemDidWake() {
+        dozing = false
+        if pending, overslept { resolve(false) }
+    }
+    // With `countdown` the answer is yes `seconds` after this call. What the closure returns decides nothing.
     func ask(timeout: Duration = .seconds(Decision.explicitSeconds), seconds: Int = Decision.seconds,
-             countdown: (@MainActor (Int) async -> Bool)? = nil,
-             fallback: (() -> Void)? = nil,
-             visible: (@MainActor () -> Bool)? = nil) async -> Bool {
+             countdown: (@MainActor (Int) -> Bool)? = nil) async -> Bool {
         guard !pending, !Task.isCancelled else { return false }
         expired = false
         timed = countdown != nil
         source = .interrupted
+        asleep = false
+        sleptBefore = clock.slept
         generation += 1
         let own = generation
         return await withTaskCancellationHandler {
@@ -116,39 +107,15 @@ struct SessionState {
                 timer = Task { [weak self,clock] in
                     var deadline = started + timeout
                     if let countdown {
-                        // AppKit can deliver the initial occlusion notification
-                        // after orderFront returns. Keep cancellation live and
-                        // start the entire interval only when actually visible.
-                        if let visible {
-                            while !visible() {
-                                guard clock.now - started < .milliseconds(250) else {
-                                    if self?.generation == own { self?.resolve(false) }
-                                    return
-                                }
-                                do { try await clock.sleep(until:clock.now + .milliseconds(16)) } catch { return }
-                                guard !Task.isCancelled, self?.generation == own, self?.pending == true else { return }
-                            }
-                        }
-                        deadline = (visible == nil ? started : clock.now) + .seconds(seconds)
+                        // One deadline, fixed when the card opened. A late tick changes the number shown, never the end.
+                        deadline = started + .seconds(seconds)
                         for remaining in (0..<seconds).reversed() {
                             let due = deadline - .seconds(remaining)
                             do { try await clock.sleep(until:due) } catch { return }
-                            guard !Task.isCancelled, self?.generation == own else { return }
-                            // A blocked UI, sleep or hidden review cannot give permission.
-                            let ready = clock.now - due < .milliseconds(500) ? await countdown(remaining) : false
-                            // No, Esc, voice or Tab can resolve this decision during the final sample.
-                            guard !Task.isCancelled, self?.generation == own, self?.pending == true else { return }
-                            guard ready, clock.now - due < .milliseconds(500) else {
-                                if let fallback {
-                                    self?.timed = false
-                                    fallback()
-                                    do { try await clock.sleep(until:clock.now + timeout) } catch { return }
-                                    guard !Task.isCancelled, self?.generation == own else { return }
-                                    self?.expired = true
-                                }
-                                self?.resolve(false)
-                                return
-                            }
+                            guard !Task.isCancelled, let self, generation == own else { return }
+                            // The timer can fire before the notice that the Mac is awake. That notice closes the card.
+                            if overslept { return systemWillSleep() }
+                            _ = countdown(remaining)
                         }
                         self?.resolve(true,source:.countdown)
                     } else {
@@ -164,10 +131,10 @@ struct SessionState {
 
     func resolve(_ value: Bool, source: Source = .interrupted) {
         guard pending else { return }
-        // Only the countdown and guarded Tab path verify visibility and audio.
-        // A stray Yes must also disarm the timer before it can send.
-        let valid = timed ? source == .countdown || source == .tab : source == .typed || source == .button
+        // Payment and deletion need the user's own Yes. A timed card has no Yes button.
+        let valid = !overslept && (source == .typed || (timed ? source == .countdown || source == .tab : source == .button))
         self.source = expired ? .timeout : (value && !valid ? .interrupted : source)
+        if !timed { sleptBefore = clock.slept }
         timer?.cancel()
         let c = continuation
         continuation = nil
@@ -271,6 +238,11 @@ enum Shortcut: Int, CaseIterable {
     private var sendID: UInt32 = 0x80000000
     private var sendEarly: (() -> Void)?
     var tabActive: Bool { sendReference != nil }
+    // Another app may own Tab. Only the running app asks for it, so a test never takes the key from the desktop.
+    var claimTab: (EventHotKeyID, inout EventHotKeyRef?) -> Bool = { id,reference in
+        AppWindow.onScreen && RegisterEventHotKey(UInt32(kVK_Tab),0,id,GetApplicationEventTarget(),0,&reference) == noErr
+    }
+    // A convenience. The card works the same without it.
     @discardableResult func reviewTab(_ send: (() -> Void)?) -> Bool {
         if let sendReference { UnregisterEventHotKey(sendReference) }
         sendReference = nil
@@ -278,8 +250,7 @@ enum Shortcut: Int, CaseIterable {
         guard let send else { return true }
         sendID &+= 1
         let id = EventHotKeyID(signature:0x544E444D,id:sendID)
-        guard handler != nil, RegisterEventHotKey(UInt32(kVK_Tab),0,id,
-                GetApplicationEventTarget(),0,&sendReference) == noErr else { return false }
+        guard handler != nil, claimTab(id,&sendReference) else { return false }
         sendEarly = send
         return true
     }

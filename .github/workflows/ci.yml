@@ -5,23 +5,22 @@ permissions:
 jobs:
   offline:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify the send model and Swift test cases
+      - name: Verify send and watch cases for Swift
         working-directory: Tests/Fixtures
         run: |
           python3 -B -m unittest -v test_send_lifecycle
           python3 -B test_send_lifecycle.py --check send-vectors.json
+          python3 -B watch_model.py --check watch-vectors.json
       - name: Build and test without network or API credentials
         shell: zsh -eo pipefail {0}
         run: |
           unset OPENAI_API_KEY
-          for command in build test; do
-            sandbox-exec -p '(version 1) (allow default) (deny network*)' swift "$command" --disable-sandbox
-          done
+          scripts/test-offline.zsh --groups "$RUNNER_TEMP/tandem-tests"
       - name: Check bundle replacement and rollback
         run: scripts/test-publish.zsh
       - name: Check recorded usage accounting

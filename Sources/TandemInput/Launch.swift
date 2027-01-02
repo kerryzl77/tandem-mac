@@ -72,9 +72,16 @@ struct LaunchState: Equatable {
         return try Self.unique(candidates,name:name)
     }
 
+    // The name can be the file's, the product's or the bundle's own.
+    static func isInFront(_ name: String) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              let url = try? AppLaunch().location(name) else { return false }
+        return Bundle(url:url)?.bundleIdentifier == front
+    }
+
     static func unique(_ candidates: [URL], name: String) throws -> URL {
         if candidates.count == 1 { return candidates[0] }
-        if candidates.count > 1 { throw InputFailure.unavailable("Several apps match. Use the exact application name.") }
+        if candidates.count > 1 { throw InputFailure.unavailable("Several apps match this name.") }
         throw InputFailure.unavailable("Application not found: \(name)")
     }
 
