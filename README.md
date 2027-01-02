@@ -14,8 +14,6 @@ I asked Tandem to plan two nights in Seattle on a $600 budget. I wanted to land 
 
 Edited for time, with searches at 2×. Nothing was booked.
 
-### Try it yourself
-
 [![Try the recipe simulation. A banana muffin recipe sits beside a shopping cart and a list of commands.](docs/recipe.png)](https://kerryzl77.github.io/tandem-mac/#replay)
 
 In the demo, click **Play example**, then **“I already have sugar.”** Watch the cart and the commands change together. The simulation runs in your browser with sample prices. It needs no API key and places no order.
