@@ -1,15 +1,14 @@
 # Tandem for Mac
 
-**Control your Mac by voice. Tandem talks back.**
+**Talk with your Mac while it works.**
 
-> “Type ‘Dinner at six’ in TextEdit.”\
-> “Make it seven and read it back.”
+Tandem is an open-source Mac assistant. It reads your screen, answers out loud and uses your mouse and keyboard. Speak or type to change the plan while it works.
 
-You see *Dinner at seven* in the document and hear Tandem read it aloud.
+[Try the interactive demo](https://kerryzl77.github.io/tandem-mac/#replay) · [How it works](https://kerryzl77.github.io/tandem-mac/#how) · [Get started](#get-started) · [Controls](#stay-in-control) · [Privacy](#privacy)
 
-Tandem is an open-source app that can see your screen, click and type for you. Ask it to watch for a reply in one window while it takes notes in another.
+[![Try the recipe simulation. A banana muffin recipe sits beside a shopping cart and a list of commands.](docs/recipe.png)](https://kerryzl77.github.io/tandem-mac/#replay)
 
-[Get started](#get-started) · [Controls](#stay-in-control) · [Privacy](#privacy)
+In the demo, click **Play example**, then **“I already have sugar.”** Watch the cart and the commands change together. The simulation runs in your browser with sample prices. It needs no API key and places no order.
 
 ## Get started
 
@@ -63,15 +62,23 @@ Choose one option, then click **Done**.
 
 Close private windows on every display. Open a blank TextEdit document there.
 
-- **Speak.** Click the purple bubble <img src="docs/setup/bubble.png" width="22" alt="Tandem">. Wait for **Listening**. Try the [dinner example](#tandem-for-mac).
+- **Speak.** Click the purple bubble <img src="docs/setup/bubble.png" width="22" alt="Tandem">. Wait for **Listening**.
 - **Type.** Right-click the bubble, turn off **Voice**, then click the bubble. You’ll get text replies only.
+
+Try this in the blank document. Give the second instruction once the first line appears.
+
+> “Type ‘Dinner at six’ in TextEdit.”\
+> “Make it seven and read it back.”
+
+Check that the document says *Dinner at seven*. In voice mode, listen for Tandem to read the new time aloud.
 
 ## Stay in control
 
 Speak or type to change a request. Move the pointer or type in another app to interrupt ordinary work. During a send countdown, use Esc to cancel. Tandem may resume on its own when you pause.
 
 - Click the **microphone** to mute yourself. Screen sharing and spoken replies continue.
-- Click the **square stop button** or press **Esc** twice within one second to end the session. If you leave it running, screen sharing continues and you may still be charged.
+- With a review card open, click **Stop** to cancel that action and keep the session open.
+- With no card open, click **Stop** or press **Esc** twice within one second to end the session. If you leave it running, screen sharing continues and you may still be charged.
 
 ### When does Tandem ask for approval?
 
@@ -85,7 +92,7 @@ Check the destination and contents. Messages, posts and requests to another agen
 
 <p><img src="docs/setup/approval.png" width="364" alt="Tandem asks whether to click Delete in Notes. Yes and No expire after 15 seconds."></p>
 
-For payments and deletions, click **Yes** to approve or **No** to decline. You can also type your answer and press Return. Voice and Tab can’t approve it. If you don’t answer within 15 seconds, Tandem skips the action.
+When the model flags a payment or deletion, click **Yes** to approve or **No** to decline. You can also type your answer and press Return. Voice and Tab can’t approve it. If you don’t answer within 15 seconds, Tandem skips the action.
 
 ### Current limitations
 
