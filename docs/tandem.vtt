@@ -1,85 +1,118 @@
 WEBVTT
 
-00:00:00.230 --> 00:00:02.030
-<v Traveler>What time does American 2933</v>
+00:00:00.133 --> 00:00:04.033
+<v Zikai>Plan me two nights in Seattle from San Francisco.</v>
 
-00:00:02.030 --> 00:00:03.510
-<v Traveler>land in San Francisco?</v>
+00:00:04.033 --> 00:00:06.500
+<v Zikai>Six hundred dollars total for flights and hotel.</v>
 
-00:00:03.510 --> 00:00:05.040
-<v Traveler>Can you check rental cars at the airport</v>
+00:00:06.500 --> 00:00:07.867
+<v Zikai>Don’t book anything.</v>
 
-00:00:05.040 --> 00:00:06.460
-<v Traveler>for an hour after we land?</v>
+00:00:07.900 --> 00:00:09.900
+<v Tandem>What dates would you like to travel,</v>
 
-00:00:06.500 --> 00:00:07.950
-<v Traveler>The driver’s 24.</v>
+00:00:09.900 --> 00:00:11.533
+<v Tandem>and how many people are going?</v>
 
-00:00:08.050 --> 00:00:09.190
-<v Traveler>Don’t book anything.</v>
+00:00:11.567 --> 00:00:15.033
+<v Zikai>February 23 to 25, 2027.</v>
 
-00:00:09.300 --> 00:00:11.180
-<v Tandem>7:24 tonight.</v>
+00:00:15.033 --> 00:00:16.533
+<v Zikai>Just me.</v>
 
-00:00:11.180 --> 00:00:13.420
-<v Tandem>And when and where should the car be returned?</v>
+00:00:17.300 --> 00:00:19.867
+<v Zikai>Wait, I need to land before noon.</v>
 
-00:00:13.450 --> 00:00:14.550
-<v Traveler>Same place.</v>
+00:00:19.900 --> 00:00:23.600
+<v Tandem>Alaska nonstop flights for $173 round trip,</v>
 
-00:00:14.560 --> 00:00:15.800
-<v Traveler>SFO.</v>
+00:00:23.600 --> 00:00:26.267
+<v Tandem>arriving in Seattle at 8:19 a.m.</v>
 
-00:00:16.400 --> 00:00:18.140
-<v Traveler>Um… for three days.</v>
+00:00:26.367 --> 00:00:29.000
+<v Zikai>Okay, uh, I want to sleep in,</v>
 
-00:00:18.440 --> 00:00:20.050
-<v Tandem>Expedia is showing</v>
+00:00:29.000 --> 00:00:31.167
+<v Zikai>so can I leave after nine both days</v>
 
-00:00:20.050 --> 00:00:22.460
-<v Tandem>$166.61 for Fox.</v>
+00:00:31.167 --> 00:00:33.200
+<v Zikai>and still afford the hotel?</v>
 
-00:00:22.660 --> 00:00:23.800
-<v Tandem>But at 24,</v>
+00:00:34.033 --> 00:00:36.267
+<v Tandem>I’ll check later departures against the budget.</v>
 
-00:00:23.800 --> 00:00:25.510
-<v Tandem>there’s a young driver fee.</v>
+00:00:37.067 --> 00:00:39.400
+<v Tandem>Yes on budget. Later Delta flights</v>
 
-00:00:25.520 --> 00:00:26.980
-<v Tandem>$22 a day.</v>
+00:00:39.400 --> 00:00:42.967
+<v Tandem>plus the hotel come to about $467.</v>
 
-00:00:27.060 --> 00:00:27.940
-<v Traveler>Hang on.</v>
+00:00:42.967 --> 00:00:44.667
+<v Tandem>But there’s a tradeoff.</v>
 
-00:00:27.940 --> 00:00:29.600
-<v Traveler>That’s another 66 bucks.</v>
+00:00:44.667 --> 00:00:47.600
+<v Tandem>Leaving San Francisco at 10:29</v>
 
-00:00:29.650 --> 00:00:31.610
-<v Tandem>About $233,</v>
+00:00:47.600 --> 00:00:50.067
+<v Tandem>gets to Seattle at 12:45,</v>
 
-00:00:31.610 --> 00:00:33.060
-<v Tandem>before tax on the fee.</v>
+00:00:50.067 --> 00:00:52.300
+<v Tandem>and the return leaves at 9:40.</v>
 
-00:00:33.180 --> 00:00:34.140
-<v Traveler>Oh, hey, actually…</v>
+00:00:52.300 --> 00:00:53.700
+<v Tandem>I didn’t find an outbound</v>
 
-00:00:34.140 --> 00:00:36.350
-<v Traveler>could you have Claude put all that on one page?</v>
+00:00:53.700 --> 00:00:56.600
+<v Tandem>that both leaves after nine and lands before noon.</v>
 
-00:00:36.350 --> 00:00:37.980
-<v Traveler>And email me the PDF.</v>
+00:00:56.600 --> 00:00:58.433
+<v Tandem>Would the later arrival work?</v>
 
-00:00:38.040 --> 00:00:40.460
-<v Tandem>I’ll pass the full details to Claude.</v>
+00:00:58.433 --> 00:01:00.767
+<v Zikai>Okay, I think this is good enough.</v>
 
-00:00:45.080 --> 00:00:47.180
-<v Tandem>The PDF is open.</v>
+00:01:00.767 --> 00:01:02.533
+<v Zikai>Could you ask Codex in a new chat</v>
 
-00:00:49.990 --> 00:00:51.320
-<v Tandem>It’s in Sent,</v>
+00:01:02.533 --> 00:01:05.533
+<v Zikai>to make this a one-page PDF called Seattle Weekend,</v>
 
-00:00:51.320 --> 00:00:52.820
-<v Tandem>with the PDF attached.</v>
+00:01:05.533 --> 00:01:08.300
+<v Zikai>open it, and preview when it’s ready?</v>
 
-00:00:52.900 --> 00:00:54.250
-<v Tandem>Nothing was booked.</v>
+00:01:12.333 --> 00:01:13.633
+<v Zikai>Oh, one more thing.</v>
+
+00:01:13.633 --> 00:01:15.767
+<v Zikai>Can I walk from that hotel</v>
+
+00:01:15.767 --> 00:01:18.267
+<v Zikai>to Pike Place Market in fifteen minutes?</v>
+
+00:01:19.000 --> 00:01:21.033
+<v Tandem>I’ll check the walking time from the hotel.</v>
+
+00:01:25.333 --> 00:01:27.667
+<v Tandem>It’s about a 20-minute walk, around a mile,</v>
+
+00:01:27.667 --> 00:01:29.333
+<v Tandem>so not quite 15 minutes.</v>
+
+00:01:30.100 --> 00:01:32.800
+<v Tandem>Codex is still creating the one-page PDF.</v>
+
+00:01:34.800 --> 00:01:37.900
+<v Zikai>When do I land? How much do I have left?</v>
+
+00:01:37.900 --> 00:01:40.467
+<v Tandem>You land in Seattle at 12:45 p.m.,</v>
+
+00:01:40.467 --> 00:01:44.600
+<v Tandem>with about $133 left from the $600 budget.</v>
+
+00:01:44.600 --> 00:01:47.000
+<v Tandem>The Seattle Weekend PDF is open in Preview,</v>
+
+00:01:47.000 --> 00:01:48.733
+<v Tandem>and nothing was booked.</v>

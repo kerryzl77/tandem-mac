@@ -4,7 +4,17 @@
 
 Tandem is an open-source Mac assistant. It reads your screen, answers out loud and uses your mouse and keyboard. Speak or type to change the plan while it works.
 
-[Try the interactive demo](https://kerryzl77.github.io/tandem-mac/#replay) · [How it works](https://kerryzl77.github.io/tandem-mac/#how) · [Get started](#get-started) · [Controls](#stay-in-control) · [Privacy](#privacy)
+[Watch the film](https://kerryzl77.github.io/tandem-mac/#film) · [Try the interactive demo](https://kerryzl77.github.io/tandem-mac/#replay) · [How it works](https://kerryzl77.github.io/tandem-mac/#how) · [Get started](#get-started) · [Controls](#stay-in-control) · [Privacy](#privacy)
+
+[![Watch the film, 1 minute 55 seconds. Two selected Delta flights on screen, with the caption “But there’s a tradeoff.”](docs/film.jpg)](https://kerryzl77.github.io/tandem-mac/#film)
+
+**One real session · 1:55 · English captions**
+
+I asked Tandem to plan two nights in Seattle on a $600 budget. I wanted to land before noon, then asked to leave after nine. Tandem couldn’t find a flight that did both, so it asked if 12:45 would work. While Codex made the itinerary PDF, Tandem checked the walk from the hotel to Pike Place Market.
+
+Edited for time, with searches at 2×. Nothing was booked.
+
+### Try it yourself
 
 [![Try the recipe simulation. A banana muffin recipe sits beside a shopping cart and a list of commands.](docs/recipe.png)](https://kerryzl77.github.io/tandem-mac/#replay)
 
