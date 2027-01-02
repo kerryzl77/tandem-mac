@@ -2,9 +2,9 @@
 
 An open-source Skydive alternative for Mac that talks back.
 
-[![Watch the film, 1 minute 55 seconds. Two selected Delta flights on screen, with the caption “But there’s a tradeoff.”](docs/film.jpg)](https://kerryzl77.github.io/tandem-mac/#film)
+[![Watch the film, 1 minute 55 seconds. Two selected Delta flights on screen, with the caption “But there’s a tradeoff.”](docs/film.jpg)](https://kerryzl77.github.io/tandem-mac/tandem.mp4)
 
-[Watch the film (1:55)](https://kerryzl77.github.io/tandem-mac/#film) · [Get started](#get-started)
+[Watch the film (1:55)](https://kerryzl77.github.io/tandem-mac/tandem.mp4) · [Get started](#get-started)
 
 ## Get started
 

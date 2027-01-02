@@ -9,11 +9,11 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kerryzl77.github.io/tandem-mac/">
 <meta property="og:title" content="Tandem for Mac · Talk with your Mac while it works.">
-<meta property="og:description" content="Watch Tandem plan a Seattle trip on a $600 budget while the requests change. Then try the interactive recipe demo.">
-<meta property="og:image" content="https://kerryzl77.github.io/tandem-mac/film.jpg">
-<meta property="og:image:width" content="1600">
-<meta property="og:image:height" content="900">
-<meta property="og:image:alt" content="A frame from the Tandem film: two selected Delta flights, with the caption “But there’s a tradeoff.”">
+<meta property="og:description" content="Try the interactive recipe demo. Change the shopping list halfway through and see how Tandem responds.">
+<meta property="og:image" content="https://kerryzl77.github.io/tandem-mac/recipe.png">
+<meta property="og:image:width" content="1710">
+<meta property="og:image:height" content="896">
+<meta property="og:image:alt" content="Tandem’s interactive example with a banana muffin recipe, shopping cart and command history.">
 <meta name="twitter:card" content="summary_large_image">
 <style>
 /* IBM Plex Sans and IBM Plex Mono · https://github.com/IBM/plex
@@ -295,21 +295,6 @@ code{white-space:nowrap}pre code{white-space:pre-wrap}footer.wrap{margin-top:32p
 .reviews p{font-size:16px;line-height:1.54;margin:0}.hands{margin-top:24px}.hands td:first-child{width:35%}.hands td,.hands th{padding:11px 12px 11px 0}
 @media(prefers-color-scheme:dark){.reviews figure{background:#22252e}}
 @media(max-width:860px){.reviews{grid-template-columns:1fr;gap:26px}.reviews figure{height:auto;padding:20px 10px}.hands td:first-child{width:39%}.said p.t:not(:empty):before{content:"Tandem  ";font:12px var(--mono);color:var(--blue)}.said p.t{margin-top:4px}.said #tl{display:none}.said{margin-bottom:10px}.origin{margin-top:20px}.reviews section{max-width:570px}.hands td,.hands th{padding:9px 8px 9px 0}}
-/* The film */
-.film{margin:0 0 40px}
-.film .frame{position:relative;aspect-ratio:16/9;background:#14161a;border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.film video{display:block;width:100%;height:100%;object-fit:contain;background:#14161a}
-.filmplay{position:absolute;inset:0;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;border:0;padding:0;background:rgba(10,12,16,.18);color:#fff;font:500 16px var(--sans);cursor:pointer}
-.filmplay[hidden]{display:none}
-.filmplay i{display:flex;align-items:center;justify-content:center;width:84px;height:84px;border-radius:50%;background:#fff;box-shadow:0 6px 24px rgba(0,0,0,.45);transition:transform .18s ease-out}
-.filmplay svg{width:30px;height:30px;margin-left:5px;fill:#15181e}
-.filmplay span{padding:7px 16px;border-radius:99px;background:rgba(21,24,30,.92)}
-.filmplay:hover i{transform:scale(1.06)}
-.filmplay:focus-visible{outline:none}.filmplay:focus-visible i{outline:3px solid #8ab4ff;outline-offset:4px}
-.film video:focus-visible{outline:3px solid #8ab4ff;outline-offset:-3px}
-.film figcaption{margin-top:12px}
-@media(max-width:580px){.film{margin-bottom:28px}.filmplay{gap:10px;font-size:14px}.filmplay i{width:60px;height:60px}.filmplay svg{width:22px;height:22px;margin-left:4px}.filmplay span{padding:5px 12px}}
-@media(prefers-reduced-motion:reduce){.filmplay i{transition:none}}
 </style>
 </head>
 <body>
@@ -322,7 +307,6 @@ code{white-space:nowrap}pre code{white-space:pre-wrap}footer.wrap{margin-top:32p
 <header class="wrap">
   <p class="name"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFgAAABYCAYAAABxlTA0AAAAAXNSR0IArs4c6QAAAGxlWElmTU0AKgAAAAgABAEaAAUAAAABAAAAPgEbAAUAAAABAAAARgEoAAMAAAABAAIAAIdpAAQAAAABAAAATgAAAAAAAACQAAAAAQAAAJAAAAABAAKgAgAEAAAAAQAAAFigAwAEAAAAAQAAAFgAAAAAjaqhFgAAAAlwSFlzAAAWJQAAFiUBSVIk8AAADAVJREFUeAHtXQtwFWcVPrs3NyEkvOSVEChDBJrkhvAqBcEiTUDbItOgYxxRHOqg8tQWUcSBMWPRyuiAtQjKjKUW20JmhHSQKY4JT0Fa3o+bREBSyiOhIRICCSQ3967n7GVzd/fuvXf37r9787j/TObu/v/5z3/+b0/Onv/8j+Wgw6QSx5xnXVkOjs8TeMHFATcC/4YLgjAQReyP1z2Bg0RRXAFaBRCa8bqe47g6vL6Gf9Wcj3N7Bd/5PQfcVQBF3o7QNS6WQnz52YtjnQ7H8yBAvgAwBcHqxUIefCj3sWPH8YHs93i9H/z9QO45Fnyj4WE7wIX5Fz4LfMJ8TuDmIwCZ0QhtuI4AVwVO2A6+tu2l+8f813B9ExVsArjEUVjg+gYAvxi1dKoJeU1XRe0+BuDbUlrufs8OM2IpwC6XO3FUOr8AtXWVbdqq9xH4tXr95RrfW263q1VvNaN0lgH84syKb/MC/ysENsOoULbSC3DTx/l+9n5ZzttWtMsc4NkzKnKdDn4zx8EzVghsFU9BgCMer2/J3oM5F1m2wQzgiRNPOof1TV0HIKxAO5vAUki7eKF9bgPgNlxveLDm1KmnPCzaZQLwnOnnRiQ4k3aiOZjEQqiY8xDghOAVikoPZn9sVhbeLIMX8yvmOpxJp7sMuAQIKYqDO0N9M4uPKYALZ1at4Xl+F9rbvmYF6Wj1qU/UN+qjGdmiBLiYL5xZ+Qbal1fNNN4Z6lIfqa8AxVFhZdgG+31bx3asWNQZAGIlIw7lSy7XeOcb9ZkNPpViflR69wOXHhIpFPXdqCYb0mC/WeCWsdKKzsgHo3abSsuyl+uVXbcGk7HHkGG3BpdAJQyMvPh0aTC5K/RG1fvUugOdz+f7yvv7c3ZH6mtEgGkQQX5uV3TFIoETrhyH1g1eT8uEPYfHVoejC2siaPhLI7Q4uMEQEiaEDWEUXBrICQuwGFvoKsPfQJ/ZXSE2/vhLaJYhTYQ/Ksad6ayBm9BdZltCASKPVxgfKgoXUoP9IcfOGRVjC2F4bqSAhFUoKk2AKViONqZTxXNDddCOfMKKMNNqK8hE0FB4dJrjKjp8MZ2JcCZykO1KhuzcZMgYlgSD053QM4WHRMxvaRGg6YEXams8cONaK1RcaIZLVY/A24YD2lglnBm5VOvNVA+lgwLjNIeGMsYM3HETUyD/S33g6ampkJgU9PwV8D2Zk9x+39zsg+NH7kPZB/egyv2wPd+2C1RIws7thq3yNlU9KHHMLci7hNqbKSey43ri5BSYt2AgjBiZZLq5igsP4d1tdajZNgONE6m7y8+Pls9WKwAuLHB/i+MooGFf6veZBFj08mCY9LlU5o0eKmuEP//hU3iA5sSuJAje+aXlrr9K7alMBL9YKrDjN29CT3hl9RDo09eh2dz/7rTB2dNNcKnyEdy60QqNDV6Y89V+UPBcH016deYXZvaGnDHJ8Nt1t+Ay2mh7kohhO8DtGkwrbjjeecUeIQBmzOoNS3+UBg5Huwhi0zgEhY+OPYC9u++C+3wz0L08vbRokAiyPC/SdSu+FAnkk8cfRCJlUi74PCOlFUQBNw2XMzHhroNJ/hf7wPIfpweBe6nyIaxc8jGsL74JF88Fg6uDtSYJvSxXFQ+Bp6awN0OaDcqwbAdYXCumSc02c/ykFFi8YjCg79ieSEt3bq+H1T/8BKqvtLTns7yg/5SVa4bA6KweLNlq8pJjKQJcOMM9zg7PYcDABHj5p0rNbUPfdcMvb8HOt+8EmQNN6U1kkiavXDsEUntp23wTrJVV0QsTMcVcEWAugX9OSWHN3bKV6dCrd6BzpLkbX6uBo4fuW9OgBtcBg5zw3WWDNErYZkmY+k0Ers9lyz6Y27QZvYC8Bnl6d9sd+Pdh+8CV2n4mvzfkjlPKIpUx+32MKQJc4kBFmsKMsQYjsrfzFgxQlJCHsGtHvSLPzptvvqSUh3XbfkxLHDwt28eIEJOV5aGEnDq9F6Rn+Ff/E43XK8DW39+23OaGkofyaZjtyrNOiwlTwpanPRHhBGFRVvC8cmDwrwP34ToGaWKdZqrkYi0PYYtLeAUXa8ZyfjRKGzshRZ4Fe3bdVdzH6mby51OBonZWJcKWx2noEVY1QHzHjMfNQbI+kOZevWzXsDV8z3r04EVTEZ4q+lLClgAeHj2LyDVzcpV27uzJpsiVbKRwYazCqkTY8jinRPvQLEtDhwdebtRIVYXNIcQIPRv6hPnwaKgmCFvyg/uHImCRnzZECfDNT2L/cpP3Ky0j7Ky7nDSa6/5kIpT/w9GwCVMnBad55KnhLq7SN5HU0TUTrMSqNA1lVSJseYxBKFWMcWtJ+CKRJwodmknyF6YZPlJdetFZlhBbC7n7xW5t8SnkjzTPpiDWuGGtwWYfuIaIiiwe9wlbahRpMlKe5MEeeb7ea9Ya3NyklE+vHLroEFv+8a51XfTREN3GqXV5yhhmqUWSN6XrurbGOv0ibMlEWBpxuXld2YHR2db5nboQVRGp5VMVm72t5zEoUWeWS7j6lReVfu+4iZY6LeFE0SxTy6dJFGUmYUsm4lqU9XVVO39GOXLLHNUDV+p0DDPh8QhgJcCELQFcrQupKInq69qCOjG7sF+U3NhWo1nmRw+te8kRtjwdw8JW7GBu+/9xT5FJ6xpo6ibWSS0Xa3kIW57OuGHNWM2PVtjQIhIpUYhw4VLr58Wk9rR+r1W3wOmPlOZLi85MHmHL0wFCGJSwdGKMZo5L3lE6K7S4b9YLykC8mc4YrbvjL9bOYhOmhC26aUVeDNceNyqgUfp/7m2AK/9RxoEXLhsMuWPt9ypIcz88au0qHz+mRV7/UBlPZzIKmFF6GuK+8ZsaXNsbeKk4nRys/kWGrSA33vPClt/VGhXfOP1jTEWAhTbfPuMcjNeg2Yw/brytqJiM8aa1rw0Fq+fHqFEfPtvX19cAeTZWJzpOjNoQAS496DqLMYmrVjdK/A+VN8I7b95RNEWavGRFGq4fywBa/WNV2rKxFs6csPbFJsqOWEpntflNBOaK54pZ1TMV37+9Vx8EMpFMnpYKm7Zlih6GfJpfVd3wLWnu5g21UL5P6S4aZqSzghzLgLrgoW3AO3+uk4dpMgL5zqceWPTKYEhKan/O4raBF3AgQn+0pvfsqSbxl2IGjffagA+Q6pKBFl+//usaOPWhDZorSURYPk6y+V6AwoLKozh+nioV2vE79IlE+MFP0mHkk+xXPV4424wv1lrxQdrRF2oD3bNjpeXZ06T2Ahos5vi2ADhsBfgGztGtWn4NZs3uC1+b1x/6M7DBNbdaYcdb9XDkQKPUTxt/CcNAUmgwrVOL1SYYEikhgYPpBb3FLQJZuIXLSHCd3MDzuN2gDO0sLSgku2t7irQJhgTCQze+h5N1f7JdOFWDpMl541Me75NL9O+TQ5cuEe11yyMfNOFMRC1qqrhP7mIzXDjTDPdwD0csEwZ3vo+HdWyVy6DSYICOshFRLmSnuA6xETHonUw7Feksx07RqQ4kJGGm3uVJ4gVpsCRzYUHVYbSB8f3KEiBhftH+Hyktz5quRRKkwRIRHZSJLof1Y0qpwU76SxgRVqHEDwmw//wDbkOoivF8CQFuQ6izIogiJMBUSKeQYoziBF3HkwYCiI2IkUaRlBUWYDritc3T8nW0MQ1ShfivHwHChLCJdAxuWICJFZ2qJAi+78SBVSJAmEQ6cYpqRASYiOh8MBworaXreMJ4A2Kh58w0wiqkm6YF5NyCyk04fl2qVdZd8nC0ZuhoxcC2Sx0IVVUP3JeVmZuNT8Wlg7zLkaDmlpSW7VwIcBAv9SVdJiLAqthHR7xSQ4G87nFFfaa+4+mrhsJIhjSYoKyr2+ytujpgV1ami74v9HR3gNdvFnYurKsrMjzwMmSD1WD6T2Tt2qdgo+auLS3LWqfuu957UwBTI3QyK8fxb2Lcokud405+Lrlier2FUICbBpgYd8XPPNAgQo+fGwpYKZ8JwMRMPNs9zfFq/EMlErT+X2YAS2zjn9qRkLAIYIl9/GNRFgNM7P2fhODjnzuTtM663/gH+6zDVsU5/slJFSBW3tLRV+LpTBZ+NJVWjoqLG63sSBjezL2IMG1FKOqan/39P5VuTekIYQx2AAAAAElFTkSuQmCC" alt="">Tandem for Mac</p>
   <nav aria-label="Main">
-    <a href="#film">Film</a>
     <a href="#replay">Demo</a>
     <a href="#how">How it works</a>
     <a href="#controls">Controls</a>
@@ -343,18 +327,6 @@ code{white-space:nowrap}pre code{white-space:pre-wrap}footer.wrap{margin-top:32p
     </div>
   </div>
 </div>
-
-<figure class="film" id="film">
-  <div class="frame">
-    <video id="filmv" controls playsinline preload="none" poster="film-poster.jpg" width="1920" height="1080" aria-label="Tandem plans a Seattle trip on a $600 budget while the requests change. 1 minute 55 seconds, with sound.">
-      <source src="tandem.mp4" type="video/mp4">
-      <track kind="captions" src="tandem.vtt" srclang="en" label="English">
-      <a href="tandem.mp4">Download the film (MP4, 15 MB)</a>
-    </video>
-    <button class="filmplay" id="filmplay" type="button" hidden aria-label="Watch the film · 1:55, with sound"><i><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2.500v19l16-9.500z"/></svg></i><span>Watch the film · 1:55</span></button>
-  </div>
-  <figcaption class="honest"><b>Real session</b>I asked Tandem to plan two nights in Seattle on a $600 budget. Could I leave San Francisco after nine and still land before noon? Watch how Tandem handles the tradeoff. Recorded January 1, 2027. Captioned and edited for time, with searches at 2×. Nothing was booked. <a href="#replay">Try the interactive example ↓</a></figcaption>
-</figure>
 
 <div class="demo" id="replay">
   <div class="said" aria-live="polite">
@@ -562,16 +534,6 @@ open build/Tandem.app</pre><button id="copy" type="button">Copy commands</button
   <span><a href="https://github.com/kerryzl77/tandem-mac">Source on GitHub</a></span>
 </footer>
 
-<script>
-(function(){
-var v=document.getElementById('filmv'),b=document.getElementById('filmplay');
-if(!v||!b||!v.play)return;
-v.controls=false;b.hidden=false;
-function start(){b.hidden=true;v.controls=true;var p=v.play();if(p&&p.catch)p.catch(function(){});v.focus()}
-b.addEventListener('click',start);
-v.addEventListener('play',function(){b.hidden=true;v.controls=true});
-})();
-</script>
 <script>
 (function(){
 var NS='http://www.w3.org/2000/svg';
